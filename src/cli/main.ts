@@ -4,13 +4,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
+import { NoteCompiler } from "../compiler/NoteCompiler.js";
+import { OpenAICompatClient, type LlmProviderName } from "../compiler/OpenAICompatClient.js";
 import {
   discoverGardenRoot,
   getGardenPaths,
+  loadUserConfig,
   writeProjectConfig,
   type ProjectConfig,
 } from "../core/config.js";
 import { assertValidSlug } from "../core/slug.js";
+import { runStdioMcpServer } from "../mcp/server.js";
+import { publishStaticGarden } from "../publish/StaticPublisher.js";
 import { addAndHarvestSource, refreshActiveSources } from "../sources/harvest.js";
 import { GardenStorage } from "../storage/GardenStorage.js";
 import { MarkdownProjector } from "../storage/MarkdownProjector.js";
@@ -339,6 +344,155 @@ export function buildProgram(): Command {
       } finally {
         await storage.close();
       }
+    });
+
+  program
+    .command("update")
+    .description("Re-fetch all active sources, refresh clippings, and optionally compile evergreen notes with an explicit LLM")
+    .option("--no-fetch", "Skip re-fetching active sources before compiling")
+    .option("--allow-http", "Allow plain http:// URLs when fetching (still enforces public IP allowlist)", false)
+    .option("--dry-run", "Preview compiler proposals without mutating notes", false)
+    .option("--provider <provider>", "Explicit LLM provider: openai | openrouter | ollama | custom")
+    .option("--model <model>", "Explicit LLM model name")
+    .option("--base-url <url>", "Explicit custom LLM base URL (for ollama/custom only)")
+    .option("--max-requests <n>", "Maximum LLM requests for this run", "25")
+    .option("--max-tokens <n>", "Maximum total tokens for this run", "100000")
+    .option("--max-cost-usd <usd>", "Maximum estimated spend in USD", "1.0")
+    .option("--allow-unknown-cost", "Allow models whose token pricing is unknown", false)
+    .option("--retry-quarantined", "Retry previously quarantined revisions", false)
+    .action(
+      async (cmdOpts: {
+        fetch: boolean;
+        allowHttp?: boolean;
+        dryRun?: boolean;
+        provider?: string;
+        model?: string;
+        baseUrl?: string;
+        maxRequests: string;
+        maxTokens: string;
+        maxCostUsd: string;
+        allowUnknownCost?: boolean;
+        retryQuarantined?: boolean;
+      }) => {
+        const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+        const logger = createLogger({ verbose: globalOpts.verbose });
+        const rootDir = requireGardenRoot(globalOpts.dir);
+        const paths = getGardenPaths(rootDir);
+
+        const storage = new GardenStorage(paths.dbPath);
+        await storage.open();
+        try {
+          const projector = new MarkdownProjector({
+            storage,
+            notesDir: paths.notesDir,
+            proposalsDir: paths.proposalsDir,
+            logger,
+          });
+
+          if (cmdOpts.fetch) {
+            const refreshRes = await refreshActiveSources({
+              storage,
+              projector,
+              logger,
+              allowHttp: cmdOpts.allowHttp,
+            });
+            logger.info(
+              `Refreshed ${refreshRes.refreshedSources} source(s): ${refreshRes.totalNewRevisions} new revision(s), ${refreshRes.projection.applied} clipping(s) projected.`
+            );
+          }
+
+          // LLM opt-in MUST come strictly from user config (~/.config/digital-gardener/config.json) or CLI flags — NEVER from project garden.config.json or ambient OPENAI_API_KEY!
+          const userConfig = loadUserConfig();
+          const chosenProvider = (cmdOpts.provider ?? userConfig.llm?.provider) as LlmProviderName | undefined;
+          const chosenModel = cmdOpts.model ?? userConfig.llm?.model;
+          const chosenBaseUrl = cmdOpts.baseUrl ?? userConfig.llm?.baseURL;
+
+          if (!chosenProvider) {
+            const status = await storage.getStatus();
+            logger.info(
+              `No LLM configured — skipping evergreen compilation (${status.items.uncompiledRevisions} revision(s) waiting; clippings are updated in ./garden/).`
+            );
+            logger.info(
+              `To enable local compilation with Ollama, add to ~/.config/digital-gardener/config.json:\n  { "llm": { "provider": "ollama", "baseURL": "http://127.0.0.1:11434/v1", "model": "llama3.1" } }`
+            );
+            return;
+          }
+
+          if (!chosenModel) {
+            throw new Error(
+              `Provider "${chosenProvider}" requires a model (set --model or "llm.model" in ~/.config/digital-gardener/config.json).`
+            );
+          }
+
+          const llmClient = new OpenAICompatClient({
+            provider: chosenProvider,
+            model: chosenModel,
+            customBaseURL: chosenBaseUrl,
+          });
+
+          const compiler = new NoteCompiler({ storage, llm: llmClient, logger });
+          const summary = await compiler.compilePending({
+            dryRun: cmdOpts.dryRun,
+            maxRequests: Number.parseInt(cmdOpts.maxRequests, 10),
+            maxTokens: Number.parseInt(cmdOpts.maxTokens, 10),
+            maxCostUsd: Number.parseFloat(cmdOpts.maxCostUsd),
+            allowUnknownCost: cmdOpts.allowUnknownCost,
+            retryQuarantined: cmdOpts.retryQuarantined,
+          });
+
+          if (cmdOpts.dryRun) {
+            process.stdout.write(`${JSON.stringify(summary.dryRunProposals, null, 2)}\n`);
+            logger.info(
+              `[dry-run] Would create ${summary.created}, update ${summary.updated}, skip ${summary.skipped}, quarantine ${summary.quarantined}.`
+            );
+            return;
+          }
+
+          const proj = await projector.reconcilePending();
+          logger.success(
+            `Compiled ${summary.processed} revision(s): ${summary.created} created, ${summary.updated} updated, ${summary.skipped} skipped, ${summary.quarantined} quarantined (${summary.clippingsAbsorbed} clipping(s) absorbed, ${proj.applied} file op(s) projected).`
+          );
+        } finally {
+          await storage.close();
+        }
+      }
+    );
+
+  program
+    .command("publish")
+    .description("Export a clean static Digital Garden (index.html, reader.js, notes/*.md, garden.json) from the SQLite snapshot")
+    .option("--out <dir>", "Output directory for static garden", "./dist-garden")
+    .option("--from-db", "Proceed from DB snapshot even if unresolved proposals exist", false)
+    .action(async (cmdOpts: { out: string; fromDb?: boolean }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+
+      const storage = new GardenStorage(paths.dbPath, { readOnly: true });
+      await storage.open();
+      try {
+        const res = await publishStaticGarden({
+          rootDir,
+          outDir: path.resolve(rootDir, cmdOpts.out),
+          storage,
+          fromDb: cmdOpts.fromDb,
+        });
+        logger.success(
+          `Published ${res.notesPublished} public note(s) to ${res.outDir} (${res.privateNotesSkipped} private note(s) excluded).`
+        );
+        logger.info(`Manifest: ${res.manifestPath}`);
+      } finally {
+        await storage.close();
+      }
+    });
+
+  program
+    .command("mcp")
+    .description("Start the read-only stdio MCP server (search, read_note, list_notes)")
+    .action(async () => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      await runStdioMcpServer({ dir: globalOpts.dir, verbose: globalOpts.verbose });
     });
 
   program
