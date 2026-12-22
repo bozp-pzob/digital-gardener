@@ -89,7 +89,8 @@ export async function addAndHarvestSource(options: {
     source.id,
     source.cursorGeneration,
     fetchResult.items,
-    fetchResult.nextCursor
+    fetchResult.nextCursor,
+    { visibility: fetchResult.visibility }
   );
 
   const projection = await options.projector.reconcilePending();
@@ -138,7 +139,8 @@ export async function refreshActiveSources(options: {
       source.id,
       source.cursorGeneration,
       fetchResult.items,
-      fetchResult.nextCursor
+      fetchResult.nextCursor,
+      { visibility: fetchResult.visibility }
     );
 
     refreshedSources += 1;

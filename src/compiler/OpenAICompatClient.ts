@@ -21,7 +21,11 @@ export interface LlmJsonClient {
   readonly model: string;
   readonly provider: LlmProviderName;
   readonly isLocal: boolean;
-  completeJson(systemPrompt: string, userPrompt: string): Promise<LlmCompletionResult>;
+  completeJson(
+    systemPrompt: string,
+    userPrompt: string,
+    options?: { maxCompletionTokens?: number }
+  ): Promise<LlmCompletionResult>;
 }
 
 // Conservative per-1M token pricing table for well-known hosted models (USD).
@@ -103,10 +107,15 @@ export class OpenAICompatClient implements LlmJsonClient {
     });
   }
 
-  public async completeJson(systemPrompt: string, userPrompt: string): Promise<LlmCompletionResult> {
+  public async completeJson(
+    systemPrompt: string,
+    userPrompt: string,
+    options?: { maxCompletionTokens?: number }
+  ): Promise<LlmCompletionResult> {
     const response = await this.client.chat.completions.create({
       model: this.model,
       temperature: 0,
+      max_tokens: options?.maxCompletionTokens ?? 2048,
       response_format: { type: "json_object" },
       messages: [
         { role: "system", content: systemPrompt },

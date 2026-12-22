@@ -6,7 +6,7 @@ import { allocateUniqueSlug, assertValidSlug, slugifyTitle } from "../core/slug.
 import type { NoteClaim, Visibility } from "../core/types.js";
 import type { GardenStorage } from "../storage/GardenStorage.js";
 import { renderNoteMarkdown } from "../storage/noteRenderer.js";
-import type { LlmJsonClient } from "./OpenAICompatClient.js";
+import { estimateModelCostUsd, type LlmJsonClient } from "./OpenAICompatClient.js";
 import { matchVerifiedSpan } from "./spanMatcher.js";
 
 const CitationProposalSchema = z.object({
@@ -90,6 +90,7 @@ interface CandidateNote {
 
 const MAX_REPAIR_RETRIES = 2;
 const MAX_SOURCE_CHARS_FOR_LLM = 8_000;
+const MAX_COMPLETION_TOKENS_PER_CALL = 2_048;
 
 const SYSTEM_PROMPT = `You compile harvested articles/releases into concise, citation-grounded evergreen Markdown notes.
 Return ONLY a strict JSON object matching one of three actions:
@@ -135,6 +136,14 @@ export class NoteCompiler {
       dryRunProposals: [],
     };
 
+    // Fail closed BEFORE dispatching any request if hosted model pricing is unknown
+    const probeCost = estimateModelCostUsd(this.llm.model, this.llm.isLocal, 1000, 1000);
+    if (probeCost === null && !this.llm.isLocal && !options.allowUnknownCost) {
+      throw new Error(
+        `Model "${this.llm.model}" has unknown pricing; pass --allow-unknown-cost or use a local/priced model.`
+      );
+    }
+
     // Recover expired leases from any prior crashed runs first (skipped on dry-run)
     if (!dryRun) {
       await this.storage.recoverExpiredLeases();
@@ -149,7 +158,11 @@ export class NoteCompiler {
     );
 
     for (const rev of pendingRevisions) {
-      if (summary.requestsUsed >= maxRequests || summary.tokensUsed >= maxTokens) {
+      if (
+        summary.requestsUsed >= maxRequests ||
+        summary.tokensUsed >= maxTokens ||
+        summary.estimatedCostUsd >= maxCostUsd
+      ) {
         this.logger?.warn("Budget limit reached — stopping compilation run.");
         break;
       }
@@ -161,7 +174,11 @@ export class NoteCompiler {
       }
 
       try {
-        const candidates = await this.findCandidateEvergreenNotes(rev.title, rev.sanitized_text);
+        const candidates = await this.findCandidateEvergreenNotes(
+          rev.title,
+          rev.sanitized_text,
+          rev.visibility
+        );
         const proposalResult = await this.requestVerifiedProposal({
           rev,
           candidates,
@@ -172,7 +189,22 @@ export class NoteCompiler {
           allowUnknownCost: options.allowUnknownCost ?? false,
         });
 
-        if (!proposalResult.ok) {
+        if (proposalResult.outcome === "budget_exhausted") {
+          this.logger?.warn(`${proposalResult.error} — releasing claim and stopping run.`);
+          if (!dryRun) {
+            await this.completeOp(opId, leaseOwner, {
+              action: "PENDING",
+              status: "abandoned",
+              targetNoteId: null,
+              promptTokens: proposalResult.promptTokens,
+              completionTokens: proposalResult.completionTokens,
+              errorText: proposalResult.error,
+            });
+          }
+          break;
+        }
+
+        if (proposalResult.outcome === "verification_failed") {
           summary.quarantined += 1;
           summary.processed += 1;
           if (!dryRun) {
@@ -222,6 +254,11 @@ export class NoteCompiler {
           promptTokens,
           completionTokens,
         });
+
+        if (applied.stale) {
+          this.logger?.warn(`Abandoning stale compiler result for revision ${rev.id} (newer revision harvested).`);
+          continue;
+        }
 
         if (proposal.action === "CREATE_NOTE") summary.created += 1;
         else summary.updated += 1;
@@ -315,10 +352,11 @@ export class NoteCompiler {
 
   private async findCandidateEvergreenNotes(
     title: string,
-    sanitizedText: string
+    sanitizedText: string,
+    sourceVisibility: Visibility
   ): Promise<CandidateNote[]> {
     const querySeed = `${title} ${sanitizedText.slice(0, 200)}`;
-    const hits = await this.storage.search(querySeed, { scope: "notes", limit: 8 });
+    const hits = await this.storage.search(querySeed, { scope: "notes", limit: 12 });
     const db = this.storage.getRawDbForTesting();
     const candidates: CandidateNote[] = [];
 
@@ -326,6 +364,8 @@ export class NoteCompiler {
       if (hit.kind !== "evergreen") continue;
       const note = await this.storage.getNoteBySlugOrId(hit.id);
       if (!note || note.kind !== "evergreen") continue;
+      // Never expose private notes to the LLM when compiling a public source
+      if (sourceVisibility === "public" && note.visibility !== "public") continue;
       const revRow = await db.get<{ claims_json: string }>(
         "SELECT claims_json FROM note_revisions WHERE note_id = ? AND version = ?",
         note.id,
@@ -343,9 +383,12 @@ export class NoteCompiler {
       if (candidates.length >= 5) break;
     }
 
-    // If lexical query matched nothing yet, supply up to 5 recent evergreen notes so merging works on small gardens.
+    // Fallback to recent evergreen notes (strictly respecting source visibility!)
     if (candidates.length === 0) {
-      const recent = await this.storage.listNotes({ limit: 10 });
+      const recent = await this.storage.listNotes({
+        visibility: sourceVisibility === "public" ? "public" : undefined,
+        limit: 10,
+      });
       for (const note of recent) {
         if (note.kind !== "evergreen") continue;
         const revRow = await db.get<{ claims_json: string }>(
@@ -378,13 +421,14 @@ export class NoteCompiler {
     allowUnknownCost: boolean;
   }): Promise<
     | {
-        ok: true;
+        outcome: "ok";
         proposal: CompilerProposal;
         verifiedCitations: Map<number, Array<{ itemRevisionId: string; quoteExcerpt: string; spanStart: number; spanEnd: number }>>;
         promptTokens: number;
         completionTokens: number;
       }
-    | { ok: false; error: string; promptTokens: number; completionTokens: number }
+    | { outcome: "budget_exhausted"; error: string; promptTokens: number; completionTokens: number }
+    | { outcome: "verification_failed"; error: string; promptTokens: number; completionTokens: number }
   > {
     const truncatedText = params.rev.sanitized_text.slice(0, MAX_SOURCE_CHARS_FOR_LLM);
     const basePrompt = JSON.stringify(
@@ -407,45 +451,63 @@ export class NoteCompiler {
     let userPrompt = basePrompt;
 
     for (let attempt = 0; attempt <= MAX_REPAIR_RETRIES; attempt += 1) {
-      // Pre-flight budget check BEFORE every outbound attempt (including repair retries)
+      // Pre-flight budget reservation BEFORE every outbound attempt (including repair retries)
       if (params.summary.requestsUsed >= params.maxRequests) {
         return {
-          ok: false,
+          outcome: "budget_exhausted",
           error: `Max requests budget (${params.maxRequests}) exhausted`,
           promptTokens: totalPromptTokens,
           completionTokens: totalCompletionTokens,
         };
       }
-      const estimatedAttemptTokens = Math.ceil((SYSTEM_PROMPT.length + userPrompt.length) / 4);
-      if (params.summary.tokensUsed + estimatedAttemptTokens > params.maxTokens) {
+      const estimatedInputTokens = Math.ceil((SYSTEM_PROMPT.length + userPrompt.length) / 4);
+      const worstCaseTokens = estimatedInputTokens + MAX_COMPLETION_TOKENS_PER_CALL;
+      if (params.summary.tokensUsed + worstCaseTokens > params.maxTokens) {
         return {
-          ok: false,
+          outcome: "budget_exhausted",
           error: `Max tokens budget (${params.maxTokens}) would be exceeded`,
           promptTokens: totalPromptTokens,
           completionTokens: totalCompletionTokens,
         };
       }
 
-      params.summary.requestsUsed += 1;
-      const result = await this.llm.completeJson(SYSTEM_PROMPT, userPrompt);
-      totalPromptTokens += result.promptTokens;
-      totalCompletionTokens += result.completionTokens;
-      params.summary.tokensUsed += result.promptTokens + result.completionTokens;
-
-      if (result.estimatedCostUsd === null) {
+      const worstCaseCost = estimateModelCostUsd(
+        this.llm.model,
+        this.llm.isLocal,
+        estimatedInputTokens,
+        MAX_COMPLETION_TOKENS_PER_CALL
+      );
+      if (worstCaseCost === null) {
         if (!this.llm.isLocal && !params.allowUnknownCost) {
           return {
-            ok: false,
+            outcome: "budget_exhausted",
             error: `Model "${this.llm.model}" has unknown pricing; pass --allow-unknown-cost or use a local/priced model.`,
             promptTokens: totalPromptTokens,
             completionTokens: totalCompletionTokens,
           };
         }
-      } else {
+      } else if (params.summary.estimatedCostUsd + worstCaseCost > params.maxCostUsd) {
+        return {
+          outcome: "budget_exhausted",
+          error: `Max cost budget ($${params.maxCostUsd.toFixed(2)}) would be exceeded`,
+          promptTokens: totalPromptTokens,
+          completionTokens: totalCompletionTokens,
+        };
+      }
+
+      params.summary.requestsUsed += 1;
+      const result = await this.llm.completeJson(SYSTEM_PROMPT, userPrompt, {
+        maxCompletionTokens: MAX_COMPLETION_TOKENS_PER_CALL,
+      });
+      totalPromptTokens += result.promptTokens;
+      totalCompletionTokens += result.completionTokens;
+      params.summary.tokensUsed += result.promptTokens + result.completionTokens;
+
+      if (result.estimatedCostUsd !== null) {
         params.summary.estimatedCostUsd += result.estimatedCostUsd;
         if (params.summary.estimatedCostUsd > params.maxCostUsd) {
           return {
-            ok: false,
+            outcome: "budget_exhausted",
             error: `Max cost budget ($${params.maxCostUsd.toFixed(2)}) exceeded`,
             promptTokens: totalPromptTokens,
             completionTokens: totalCompletionTokens,
@@ -462,7 +524,7 @@ export class NoteCompiler {
           params.candidates
         );
         return {
-          ok: true,
+          outcome: "ok",
           proposal,
           verifiedCitations,
           promptTokens: totalPromptTokens,
@@ -475,7 +537,7 @@ export class NoteCompiler {
     }
 
     return {
-      ok: false,
+      outcome: "verification_failed",
       error: `Failed verification after ${MAX_REPAIR_RETRIES + 1} attempts: ${lastError}`,
       promptTokens: totalPromptTokens,
       completionTokens: totalCompletionTokens,
@@ -552,6 +614,7 @@ export class NoteCompiler {
         spanEnd: number;
       }> = [];
 
+      const seenSpanKeys = new Set<string>();
       for (const cit of claim.citations) {
         if (cit.itemRevisionId !== rev.id) {
           throw new Error(
@@ -564,6 +627,10 @@ export class NoteCompiler {
             `Citation quoteExcerpt did not match source text verbatim: "${cit.quoteExcerpt.slice(0, 80)}"`
           );
         }
+        // Deduplicate verified spans per claim so identical/whitespace-variant quotes never hit SQLite UNIQUE constraint
+        const spanKey = `${rev.id}:${matched.spanStart}:${matched.spanEnd}`;
+        if (seenSpanKeys.has(spanKey)) continue;
+        seenSpanKeys.add(spanKey);
         verifiedForClaim.push({
           itemRevisionId: rev.id,
           quoteExcerpt: matched.matchedText,
@@ -592,7 +659,7 @@ export class NoteCompiler {
     >;
     promptTokens: number;
     completionTokens: number;
-  }): Promise<{ noteId: string; clippingsAbsorbed: number }> {
+  }): Promise<{ noteId: string; clippingsAbsorbed: number; stale: boolean }> {
     const db = this.storage.getRawDbForTesting();
     const now = Math.floor(Date.now() / 1000);
 
@@ -607,6 +674,40 @@ export class NoteCompiler {
       if (!leaseCheck) {
         throw new Error("Lost compiler lease before commit.");
       }
+
+      // Verify item revision is STILL current, source is STILL active, and re-read current visibility!
+      const liveItem = await db.get<{
+        current_revision_id: string | null;
+        archived_at: number | null;
+        visibility: Visibility;
+      }>(
+        `SELECT i.current_revision_id, s.archived_at, s.visibility
+         FROM items i
+         JOIN sources s ON s.id = i.source_id
+         WHERE i.id = ?`,
+        params.rev.item_id
+      );
+
+      if (!liveItem || liveItem.archived_at !== null || liveItem.current_revision_id !== params.rev.id) {
+        await db.run(
+          `UPDATE cultivation_ops
+           SET action = 'PENDING', status = 'abandoned', prompt_tokens = ?, completion_tokens = ?,
+               error_text = 'Item revision superseded or source archived before commit', updated_at = ?
+           WHERE op_id = ? AND lease_owner = ? AND status = 'in_progress'`,
+          params.promptTokens,
+          params.completionTokens,
+          now,
+          params.opId,
+          params.leaseOwner
+        );
+        await db.exec("COMMIT;");
+        return { noteId: "", clippingsAbsorbed: 0, stale: true };
+      }
+
+      const currentVisibility: Visibility =
+        liveItem.visibility === "private" || params.rev.visibility === "private"
+          ? "private"
+          : "public";
 
       let noteId: string;
       let slug: string;
@@ -637,8 +738,15 @@ export class NoteCompiler {
         params.rev.item_id
       );
 
+      const absorbedClipBySlug = new Map<string, any>();
       for (const clip of absorbedClippings) {
+        absorbedClipBySlug.set(clip.slug, clip);
         await db.run("UPDATE notes SET deleted_at = ?, updated_at = ? WHERE id = ?", now, now, clip.id);
+        await db.run(
+          "UPDATE projection_outbox SET status = 'superseded', updated_at = ? WHERE note_id = ? AND status = 'proposal_written'",
+          now,
+          clip.id
+        );
         await db.run(
           `INSERT INTO projection_outbox (
              note_id, note_version, op, target_slug, previous_slug,
@@ -670,8 +778,10 @@ export class NoteCompiler {
           .map((t) => sanitizeSingleLineText(t).toLowerCase())
           .filter(Boolean);
         nextVersion = 1;
-        visibility = params.rev.visibility;
-        expectedPrevHash = null;
+        visibility = currentVisibility;
+        // If reusing the absorbed clipping's slug, transfer its last_projected_hash so untouched clipping isn't flagged as a human edit!
+        const reusedClip = absorbedClipBySlug.get(slug);
+        expectedPrevHash = reusedClip?.last_projected_hash ?? null;
       } else {
         const target = await db.get<any>(
           "SELECT * FROM notes WHERE id = ? AND deleted_at IS NULL",
@@ -695,7 +805,7 @@ export class NoteCompiler {
               .filter(Boolean);
         nextVersion = target.version + 1;
         visibility =
-          target.visibility === "private" || params.rev.visibility === "private"
+          target.visibility === "private" || currentVisibility === "private"
             ? "private"
             : "public";
         expectedPrevHash = target.last_projected_hash ?? null;
@@ -758,17 +868,18 @@ export class NoteCompiler {
         });
       }
 
-      // Resolve validated related note links
+      // Resolve validated related note links (strictly respecting visibility!)
       const linkedNoteIds: string[] = [];
       const relatedSlugs: string[] = [];
       for (const rawLink of params.proposal.links) {
         const cleanSlug = slugifyTitle(rawLink);
         if (cleanSlug === slug) continue;
-        const linked = await db.get<{ id: string; slug: string }>(
-          "SELECT id, slug FROM notes WHERE slug = ? AND deleted_at IS NULL",
+        const linked = await db.get<{ id: string; slug: string; visibility: Visibility }>(
+          "SELECT id, slug, visibility FROM notes WHERE slug = ? AND deleted_at IS NULL",
           cleanSlug
         );
         if (linked) {
+          if (visibility === "public" && linked.visibility !== "public") continue;
           linkedNoteIds.push(linked.id);
           relatedSlugs.push(linked.slug);
         }
@@ -876,6 +987,12 @@ export class NoteCompiler {
       }
 
       await db.run(
+        "UPDATE projection_outbox SET status = 'superseded', updated_at = ? WHERE note_id = ? AND status = 'proposal_written'",
+        now,
+        noteId
+      );
+
+      await db.run(
         `INSERT INTO projection_outbox (
            note_id, note_version, op, target_slug, previous_slug,
            expected_prev_hash, previous_expected_hash, desired_hash,
@@ -907,7 +1024,7 @@ export class NoteCompiler {
       );
 
       await db.exec("COMMIT;");
-      return { noteId, clippingsAbsorbed: absorbedClippings.length };
+      return { noteId, clippingsAbsorbed: absorbedClippings.length, stale: false };
     } catch (err) {
       await db.exec("ROLLBACK;");
       throw err;
@@ -918,8 +1035,8 @@ export class NoteCompiler {
     opId: string,
     leaseOwner: string,
     fields: {
-      action: "SKIP_NOISE" | "QUARANTINED";
-      status: "skipped" | "quarantined";
+      action: "PENDING" | "SKIP_NOISE" | "QUARANTINED";
+      status: "abandoned" | "skipped" | "quarantined";
       targetNoteId: string | null;
       promptTokens: number;
       completionTokens: number;

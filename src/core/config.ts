@@ -101,8 +101,24 @@ export function loadProjectConfig(rootDir: string): ProjectConfig {
   };
 }
 
+export function assertNotSymlinkIfExists(filePath: string): boolean {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symlink: ${filePath}`);
+    }
+    return true;
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 export function writeProjectConfig(rootDir: string, config: ProjectConfig): void {
   const { configPath } = getGardenPaths(rootDir);
+  assertNotSymlinkIfExists(configPath);
   const validated = ProjectConfigSchema.parse(config);
   fs.writeFileSync(configPath, `${JSON.stringify(validated, null, 2)}\n`, "utf8");
 }

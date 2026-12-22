@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import YAML from "yaml";
 import {
   escapeMarkdownInline,
+  markdownLinkDestination,
   sanitizeHttpUrl,
   sanitizeSingleLineText,
 } from "../core/sanitizer.js";
@@ -54,6 +55,7 @@ export function renderNoteMarkdown(input: RenderNoteInput): { markdown: string; 
       input.claims
         .flatMap((c) => c.citations.map((cit) => sanitizeHttpUrl(cit.sourceUrl)))
         .filter((u): u is string => u !== null)
+        .map(markdownLinkDestination)
     )
   );
 
@@ -91,7 +93,8 @@ export function renderNoteMarkdown(input: RenderNoteInput): { markdown: string; 
       const safeUrl = sanitizeHttpUrl(cit.sourceUrl);
       if (escapedQuote && safeUrl) {
         const label = escapeMarkdownInline(getHostnameLabel(safeUrl));
-        lines.push(`  > "${escapedQuote}" — [${label}](${safeUrl})`);
+        const encodedDest = markdownLinkDestination(safeUrl);
+        lines.push(`  > "${escapedQuote}" — [${label}](<${encodedDest}>)`);
       } else if (escapedQuote) {
         lines.push(`  > "${escapedQuote}"`);
       }

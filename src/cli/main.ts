@@ -7,6 +7,7 @@ import { Command } from "commander";
 import { NoteCompiler } from "../compiler/NoteCompiler.js";
 import { OpenAICompatClient, type LlmProviderName } from "../compiler/OpenAICompatClient.js";
 import {
+  assertNotSymlinkIfExists,
   discoverGardenRoot,
   getGardenPaths,
   loadUserConfig,
@@ -49,7 +50,8 @@ function detectGitHubGardenId(rootDir: string): string {
 
 function ensureSafeGitignore(rootDir: string): void {
   const gitignorePath = path.join(rootDir, ".gitignore");
-  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf8") : "";
+  const exists = assertNotSymlinkIfExists(gitignorePath);
+  const existing = exists ? fs.readFileSync(gitignorePath, "utf8") : "";
   const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
   const toAdd = GITIGNORE_REQUIRED_ENTRIES.filter((entry) => !existingLines.has(entry));
   if (toAdd.length === 0) return;
@@ -92,7 +94,7 @@ export function buildProgram(): Command {
       fs.mkdirSync(paths.notesDir, { recursive: true });
       ensureSafeGitignore(rootDir);
 
-      if (!fs.existsSync(paths.configPath)) {
+      if (!assertNotSymlinkIfExists(paths.configPath)) {
         const config: ProjectConfig = {
           id: detectGitHubGardenId(rootDir),
           title: cmdOpts.title ?? path.basename(rootDir),
@@ -160,8 +162,8 @@ export function buildProgram(): Command {
 
   program
     .command("search <query>")
-    .description("Search compiled notes and/or harvested items locally via SQLite FTS5 (zero LLM required)")
-    .option("--scope <scope>", "Search scope: notes | items | all", "notes")
+    .description("Search compiled notes and harvested items locally via SQLite FTS5 (zero LLM required)")
+    .option("--scope <scope>", "Search scope: all | notes | items", "all")
     .option("--limit <n>", "Maximum results (1-50)", "10")
     .option("--json", "Output JSON to stdout", false)
     .action(async (query: string, cmdOpts: { scope: string; limit: string; json?: boolean }) => {
@@ -171,7 +173,7 @@ export function buildProgram(): Command {
       const paths = getGardenPaths(rootDir);
 
       const scope =
-        cmdOpts.scope === "items" || cmdOpts.scope === "all" ? cmdOpts.scope : "notes";
+        cmdOpts.scope === "notes" || cmdOpts.scope === "items" ? cmdOpts.scope : "all";
       const limit = Number.parseInt(cmdOpts.limit, 10);
 
       const storage = new GardenStorage(paths.dbPath, { readOnly: true });
@@ -379,7 +381,8 @@ export function buildProgram(): Command {
         const rootDir = requireGardenRoot(globalOpts.dir);
         const paths = getGardenPaths(rootDir);
 
-        const storage = new GardenStorage(paths.dbPath);
+        // Dry-run MUST open SQLite read-only and never fetch/mutate DB or ./garden/ files!
+        const storage = new GardenStorage(paths.dbPath, { readOnly: Boolean(cmdOpts.dryRun) });
         await storage.open();
         try {
           const projector = new MarkdownProjector({
@@ -389,7 +392,7 @@ export function buildProgram(): Command {
             logger,
           });
 
-          if (cmdOpts.fetch) {
+          if (cmdOpts.fetch && !cmdOpts.dryRun) {
             const refreshRes = await refreshActiveSources({
               storage,
               projector,
@@ -399,6 +402,8 @@ export function buildProgram(): Command {
             logger.info(
               `Refreshed ${refreshRes.refreshedSources} source(s): ${refreshRes.totalNewRevisions} new revision(s), ${refreshRes.projection.applied} clipping(s) projected.`
             );
+          } else if (cmdOpts.dryRun && cmdOpts.fetch) {
+            logger.info("[dry-run] Skipping persistent source fetch; previewing compilation over existing uncompiled revisions.");
           }
 
           // LLM opt-in MUST come strictly from user config (~/.config/digital-gardener/config.json) or CLI flags — NEVER from project garden.config.json or ambient OPENAI_API_KEY!
@@ -463,7 +468,8 @@ export function buildProgram(): Command {
     .description("Export a clean static Digital Garden (index.html, reader.js, notes/*.md, garden.json) from the SQLite snapshot")
     .option("--out <dir>", "Output directory for static garden", "./dist-garden")
     .option("--from-db", "Proceed from DB snapshot even if unresolved proposals exist", false)
-    .action(async (cmdOpts: { out: string; fromDb?: boolean }) => {
+    .option("--verify-committed", "Only publish public notes whose exact bytes match committed ./garden/<slug>.md", false)
+    .action(async (cmdOpts: { out: string; fromDb?: boolean; verifyCommitted?: boolean }) => {
       const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
       const logger = createLogger({ verbose: globalOpts.verbose });
       const rootDir = requireGardenRoot(globalOpts.dir);
@@ -477,6 +483,7 @@ export function buildProgram(): Command {
           outDir: path.resolve(rootDir, cmdOpts.out),
           storage,
           fromDb: cmdOpts.fromDb,
+          verifyCommitted: cmdOpts.verifyCommitted,
         });
         logger.success(
           `Published ${res.notesPublished} public note(s) to ${res.outDir} (${res.privateNotesSkipped} private note(s) excluded).`
@@ -560,10 +567,13 @@ export function buildProgram(): Command {
               proposalsDir: paths.proposalsDir,
               logger,
             });
-            const summary = await projector.reconcilePending();
+            const summary = await projector.reconcilePending({ retryFailed: true });
             logger.info(
               `Outbox reconcile: ${summary.applied} applied, ${summary.proposalsWritten} proposal(s), ${summary.superseded} superseded, ${summary.failed} failed.`
             );
+            if (summary.failed > 0) {
+              process.exitCode = 1;
+            }
           }
           if (runAll || cmdOpts.rebuildFts) {
             await storage.rebuildFts();

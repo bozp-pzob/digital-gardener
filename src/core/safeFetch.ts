@@ -50,6 +50,17 @@ export function isPublicUnicastIp(rawIp: string): boolean {
       parsed = v6.toIPv4Address();
     } else {
       const parts = v6.parts;
+      // Deprecated IPv4-compatible IPv6 (::a.b.c.d — first 96 bits all zero)
+      if (
+        parts[0] === 0 &&
+        parts[1] === 0 &&
+        parts[2] === 0 &&
+        parts[3] === 0 &&
+        parts[4] === 0 &&
+        parts[5] === 0
+      ) {
+        return false;
+      }
       // NAT64 well-known prefix 64:ff9b::/96
       if (parts[0] === 0x0064 && parts[1] === 0xff9b && parts[2] === 0 && parts[3] === 0 && parts[4] === 0 && parts[5] === 0) {
         const embeddedV4 = new ipaddr.IPv4([

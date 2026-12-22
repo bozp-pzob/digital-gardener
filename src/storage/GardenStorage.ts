@@ -118,34 +118,35 @@ export class GardenStorage {
 
   private async runMigrations(): Promise<void> {
     const db = this.requireWritable();
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY NOT NULL,
-        applied_at INTEGER NOT NULL
+    await db.exec("BEGIN IMMEDIATE;");
+    try {
+      await db.exec(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY NOT NULL,
+          applied_at INTEGER NOT NULL
+        );
+      `);
+
+      const appliedRows = await db.all<Array<{ version: number }>>(
+        "SELECT version FROM schema_migrations ORDER BY version ASC"
       );
-    `);
+      const applied = new Set(appliedRows.map((r) => r.version));
 
-    const appliedRows = await db.all<Array<{ version: number }>>(
-      "SELECT version FROM schema_migrations ORDER BY version ASC"
-    );
-    const applied = new Set(appliedRows.map((r) => r.version));
-
-    for (const migration of ALL_MIGRATIONS) {
-      if (applied.has(migration.version)) continue;
-      const now = Math.floor(Date.now() / 1000);
-      await db.exec("BEGIN IMMEDIATE;");
-      try {
+      for (const migration of ALL_MIGRATIONS) {
+        if (applied.has(migration.version)) continue;
+        const now = Math.floor(Date.now() / 1000);
         await db.exec(migration.sql);
         await db.run(
           "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
           migration.version,
           now
         );
-        await db.exec("COMMIT;");
-      } catch (err) {
-        await db.exec("ROLLBACK;");
-        throw err;
       }
+
+      await db.exec("COMMIT;");
+    } catch (err) {
+      await db.exec("ROLLBACK;");
+      throw err;
     }
   }
 
@@ -220,7 +221,8 @@ export class GardenStorage {
     sourceId: string,
     expectedCursorGeneration: number,
     harvestedItems: HarvestedItem[],
-    nextCursor: string | null
+    nextCursor: string | null,
+    options: { visibility?: Visibility } = {}
   ): Promise<CommitHarvestResult> {
     const db = this.requireWritable();
     const now = Math.floor(Date.now() / 1000);
@@ -245,7 +247,33 @@ export class GardenStorage {
         );
       }
 
-      const sourceVisibility: Visibility = sourceRow.visibility === "private" ? "private" : "public";
+      const sourceVisibility: Visibility =
+        sourceRow.visibility === "private" || options.visibility === "private"
+          ? "private"
+          : "public";
+
+      // If a previously public source turned private, promote the source AND all notes citing it transactionally.
+      if (sourceVisibility === "private" && sourceRow.visibility !== "private") {
+        await db.run("UPDATE sources SET visibility = 'private' WHERE id = ?", sourceId);
+        await db.run(
+          `UPDATE notes
+           SET visibility = 'private', updated_at = ?
+           WHERE visibility != 'private'
+             AND (
+               source_item_id IN (SELECT id FROM items WHERE source_id = ?)
+               OR id IN (
+                 SELECT DISTINCT nc.note_id
+                 FROM note_citations nc
+                 JOIN item_revisions ir ON ir.id = nc.item_revision_id
+                 JOIN items i ON i.id = ir.item_id
+                 WHERE i.source_id = ?
+               )
+             )`,
+          now,
+          sourceId,
+          sourceId
+        );
+      }
 
       for (const rawItem of harvestedItems) {
         const sanitizedText = sanitizeHarvestedText(rawItem.text);
@@ -508,6 +536,15 @@ export class GardenStorage {
       excerptSlice.spanEnd
     );
 
+    // Supersede any older pending proposals for this note so resolving a newer version never resurrects an older proposal
+    await db.run(
+      `UPDATE projection_outbox
+       SET status = 'superseded', updated_at = ?
+       WHERE note_id = ? AND status = 'proposal_written'`,
+      params.now,
+      noteId
+    );
+
     await db.run(
       `INSERT INTO projection_outbox (
          note_id, note_version, op, target_slug, previous_slug,
@@ -537,12 +574,24 @@ export class GardenStorage {
     const startIdx = sanitizedText.search(/\S/);
     const spanStart = startIdx >= 0 ? startIdx : 0;
     const maxLen = 280;
-    const rawSlice = sanitizedText.slice(spanStart, spanStart + maxLen);
+    let rawSlice = sanitizedText.slice(spanStart, spanStart + maxLen);
+    // Prefer trimming on a word boundary when slicing inside a longer document
+    if (spanStart + maxLen < sanitizedText.length && !/\s/.test(sanitizedText[spanStart + maxLen] ?? "")) {
+      const lastSpace = rawSlice.lastIndexOf(" ");
+      if (lastSpace > 80) {
+        rawSlice = rawSlice.slice(0, lastSpace);
+      }
+    }
     const trimmed = rawSlice.trimEnd();
     const spanEnd = Math.max(spanStart + 1, spanStart + trimmed.length);
     const quote = sanitizedText.slice(spanStart, spanEnd);
     const singleLine = sanitizeSingleLineText(quote);
-    const summary = singleLine.length > 200 ? `${singleLine.slice(0, 197)}...` : singleLine;
+    let summary = singleLine;
+    if (singleLine.length > 200) {
+      const cut = singleLine.slice(0, 197);
+      const lastSpace = cut.lastIndexOf(" ");
+      summary = `${(lastSpace > 80 ? cut.slice(0, lastSpace) : cut).trimEnd()}...`;
+    }
     return {
       summary: summary || "Harvested source clipping.",
       quote,
@@ -694,12 +743,91 @@ export class GardenStorage {
     return rows.map((r) => this.mapNoteRow(r));
   }
 
-  public async getPendingOutbox(): Promise<OutboxRecord[]> {
+  /**
+   * Unbounded consistent snapshot export for `StaticPublisher` (never clamped to interactive search limits).
+   */
+  public async exportAllNotesSnapshot(options: { visibility: Visibility }): Promise<{
+    notes: NoteRecord[];
+    excludedPrivateCount: number;
+  }> {
     const db = this.requireDb();
-    const rows = await db.all<any[]>(
-      "SELECT * FROM projection_outbox WHERE status = 'pending' ORDER BY id ASC"
-    );
+    await db.exec("BEGIN DEFERRED;");
+    try {
+      const rows = await db.all<any[]>(
+        `SELECT * FROM notes
+         WHERE deleted_at IS NULL AND visibility = ?
+         ORDER BY updated_at DESC, slug ASC`,
+        options.visibility
+      );
+      const privRow = await db.get<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL AND visibility = 'private'"
+      );
+      await db.exec("COMMIT;");
+      return {
+        notes: rows.map((r) => this.mapNoteRow(r)),
+        excludedPrivateCount: privRow?.c ?? 0,
+      };
+    } catch (err) {
+      await db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  public async getPendingOutbox(options: { includeFailed?: boolean } = {}): Promise<OutboxRecord[]> {
+    const db = this.requireDb();
+    const sql = options.includeFailed
+      ? "SELECT * FROM projection_outbox WHERE status IN ('pending', 'failed') ORDER BY id ASC"
+      : "SELECT * FROM projection_outbox WHERE status = 'pending' ORDER BY id ASC";
+    const rows = await db.all<any[]>(sql);
     return rows.map((r) => this.mapOutboxRow(r));
+  }
+
+  /**
+   * Atomically acknowledges an interrupted predecessor outbox entry AND persists the updated
+   * effective predecessor hash/slug onto its successor so a second crash never causes false conflicts.
+   */
+  public async reconcilePredecessorOutboxTx(params: {
+    predOutboxId: number;
+    successorOutboxId: number;
+    noteId: string;
+    projectedHash: string;
+    projectedSlug: string;
+    successorPrevSlug: string | null;
+    successorPrevSlugHash: string | null;
+  }): Promise<void> {
+    const db = this.requireWritable();
+    const now = Math.floor(Date.now() / 1000);
+    await db.exec("BEGIN IMMEDIATE;");
+    try {
+      await db.run(
+        "UPDATE projection_outbox SET status = 'applied', error_text = NULL, updated_at = ? WHERE id = ? AND status IN ('pending', 'failed')",
+        now,
+        params.predOutboxId
+      );
+      await db.run(
+        `UPDATE notes
+         SET last_projected_hash = ?, last_projected_slug = ?,
+             acknowledged_disk_hash = NULL, acknowledged_note_version = NULL
+         WHERE id = ?`,
+        params.projectedHash,
+        params.projectedSlug,
+        params.noteId
+      );
+      await db.run(
+        `UPDATE projection_outbox
+         SET expected_prev_hash = ?, previous_slug = ?, previous_expected_hash = ?, updated_at = ?
+         WHERE id = ? AND status IN ('pending', 'failed')`,
+        params.projectedHash,
+        params.successorPrevSlug,
+        params.successorPrevSlugHash,
+        now,
+        params.successorOutboxId
+      );
+      await db.exec("COMMIT;");
+    } catch (err) {
+      await db.exec("ROLLBACK;");
+      throw err;
+    }
   }
 
   public async getPendingOutboxForNote(noteId: string): Promise<OutboxRecord[]> {
@@ -726,14 +854,25 @@ export class GardenStorage {
     noteId: string;
     projectedHash: string | null;
     projectedSlug: string | null;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const db = this.requireWritable();
     const now = Math.floor(Date.now() / 1000);
     await db.exec("BEGIN IMMEDIATE;");
     try {
-      await db.run(
-        "UPDATE projection_outbox SET status = 'applied', error_text = NULL, updated_at = ? WHERE id = ?",
+      const res = await db.run(
+        "UPDATE projection_outbox SET status = 'applied', error_text = NULL, updated_at = ? WHERE id = ? AND status IN ('pending', 'proposal_written', 'failed')",
         now,
+        params.outboxId
+      );
+      if ((res.changes ?? 0) !== 1) {
+        await db.exec("ROLLBACK;");
+        return false;
+      }
+      // Supersede any older proposal_written rows for this note so resolving never resurrects stale proposals
+      await db.run(
+        "UPDATE projection_outbox SET status = 'superseded', updated_at = ? WHERE note_id = ? AND id < ? AND status = 'proposal_written'",
+        now,
+        params.noteId,
         params.outboxId
       );
       await db.run(
@@ -746,6 +885,7 @@ export class GardenStorage {
         params.noteId
       );
       await db.exec("COMMIT;");
+      return true;
     } catch (err) {
       await db.exec("ROLLBACK;");
       throw err;
@@ -759,24 +899,47 @@ export class GardenStorage {
   ): Promise<void> {
     const db = this.requireWritable();
     const now = Math.floor(Date.now() / 1000);
-    await db.run(
-      "UPDATE projection_outbox SET status = ?, error_text = ?, updated_at = ? WHERE id = ?",
-      status,
-      errorText,
-      now,
-      outboxId
-    );
+    await db.exec("BEGIN IMMEDIATE;");
+    try {
+      const row = await db.get<{ note_id: string }>(
+        "SELECT note_id FROM projection_outbox WHERE id = ?",
+        outboxId
+      );
+      if (status === "proposal_written" && row) {
+        await db.run(
+          "UPDATE projection_outbox SET status = 'superseded', updated_at = ? WHERE note_id = ? AND id < ? AND status = 'proposal_written'",
+          now,
+          row.note_id,
+          outboxId
+        );
+      }
+      await db.run(
+        "UPDATE projection_outbox SET status = ?, error_text = ?, updated_at = ? WHERE id = ?",
+        status,
+        errorText,
+        now,
+        outboxId
+      );
+      await db.exec("COMMIT;");
+    } catch (err) {
+      await db.exec("ROLLBACK;");
+      throw err;
+    }
   }
 
   public async listProposals(): Promise<ProposalRecord[]> {
     const db = this.requireDb();
+    // Only return proposals matching the CURRENT active note ID, version, and slug
     const rows = await db.all<any[]>(
       `SELECT o.id AS outbox_id, o.note_id, o.note_version, o.target_slug, o.desired_hash, o.updated_at
        FROM projection_outbox o
+       JOIN notes n ON n.id = o.note_id
        WHERE o.status = 'proposal_written'
+         AND n.deleted_at IS NULL
+         AND n.version = o.note_version
+         AND n.slug = o.target_slug
        ORDER BY o.id DESC`
     );
-    // Return latest proposal per slug
     const seen = new Set<string>();
     const results: ProposalRecord[] = [];
     for (const row of rows) {
@@ -805,17 +968,24 @@ export class GardenStorage {
     await db.exec("BEGIN IMMEDIATE;");
     try {
       await db.run(
-        "UPDATE projection_outbox SET status = 'discarded', updated_at = ? WHERE id = ?",
+        "UPDATE projection_outbox SET status = 'discarded', updated_at = ? WHERE id = ? AND status = 'proposal_written'",
         now,
+        params.outboxId
+      );
+      await db.run(
+        "UPDATE projection_outbox SET status = 'superseded', updated_at = ? WHERE note_id = ? AND id < ? AND status = 'proposal_written'",
+        now,
+        params.noteId,
         params.outboxId
       );
       await db.run(
         `UPDATE notes
          SET acknowledged_disk_hash = ?, acknowledged_note_version = ?
-         WHERE id = ?`,
+         WHERE id = ? AND version = ? AND deleted_at IS NULL`,
         params.diskHash,
         params.noteVersion,
-        params.noteId
+        params.noteId,
+        params.noteVersion
       );
       await db.exec("COMMIT;");
     } catch (err) {
@@ -848,7 +1018,43 @@ export class GardenStorage {
       }
 
       const newVersion = note.version + 1;
-      const desiredHash = sha256Text(targetRev.body_md);
+      const histClaims = JSON.parse(targetRev.claims_json || "[]") as NoteClaim[];
+      const histCitations = await db.all<any[]>(
+        "SELECT * FROM note_citations WHERE note_id = ? AND note_version = ? ORDER BY id ASC",
+        note.id,
+        targetVersion
+      );
+      const histEdgeSlugs = await db.all<Array<{ slug: string }>>(
+        `SELECT n.slug FROM note_edges e
+         JOIN notes n ON n.id = e.to_note_id
+         WHERE e.from_note_id = ? AND e.note_version = ? AND n.deleted_at IS NULL`,
+        note.id,
+        targetVersion
+      );
+
+      // Re-render Markdown with the new monotonic version & timestamp so frontmatter matches DB version!
+      const tags = String(targetRev.tags_text || "")
+        .split(/\s+/)
+        .filter(Boolean);
+      const { markdown: regeneratedBody, sha256: desiredHash } = renderNoteMarkdown({
+        id: note.id,
+        slug: targetRev.slug,
+        title: targetRev.title,
+        kind: targetRev.kind,
+        version: newVersion,
+        updatedAt: now,
+        tags,
+        claims: histClaims.map((claim) => ({
+          text: claim.text,
+          citations: histCitations
+            .filter((c) => c.claim_id === claim.claimId)
+            .map((c) => ({
+              quoteExcerpt: c.quote_excerpt,
+              sourceUrl: c.source_url ?? null,
+            })),
+        })),
+        relatedSlugs: histEdgeSlugs.map((e) => e.slug),
+      });
 
       await db.run(
         `UPDATE notes
@@ -858,7 +1064,7 @@ export class GardenStorage {
         targetRev.slug,
         targetRev.title,
         targetRev.tags_text,
-        targetRev.body_md,
+        regeneratedBody,
         newVersion,
         now,
         note.id
@@ -874,7 +1080,7 @@ export class GardenStorage {
         targetRev.slug,
         targetRev.title,
         targetRev.tags_text,
-        targetRev.body_md,
+        regeneratedBody,
         targetRev.claims_json,
         now
       );
@@ -898,6 +1104,12 @@ export class GardenStorage {
         now,
         note.id,
         targetVersion
+      );
+
+      await db.run(
+        "UPDATE projection_outbox SET status = 'superseded', updated_at = ? WHERE note_id = ? AND status = 'proposal_written'",
+        now,
+        note.id
       );
 
       await db.run(
@@ -973,15 +1185,20 @@ export class GardenStorage {
 
     const itemsTotal = (await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM items"))?.c ?? 0;
     const revTotal = (await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM item_revisions"))?.c ?? 0;
+    // Share exact current-revision & active-source predicates with NoteCompiler (no phantom backlog)
     const uncompiled =
       (
         await db.get<{ c: number }>(
           `SELECT COUNT(*) AS c FROM item_revisions ir
-           WHERE NOT EXISTS (
-             SELECT 1 FROM cultivation_ops co
-             WHERE co.item_revision_id = ir.id
-               AND co.status IN ('in_progress', 'applied', 'skipped', 'quarantined')
-           )`
+           JOIN items i ON i.id = ir.item_id
+           JOIN sources s ON s.id = i.source_id
+           WHERE i.current_revision_id = ir.id
+             AND s.archived_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM cultivation_ops co
+               WHERE co.item_revision_id = ir.id
+                 AND co.status IN ('in_progress', 'applied', 'skipped', 'quarantined')
+             )`
         )
       )?.c ?? 0;
     const quarantined =

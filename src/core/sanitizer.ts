@@ -65,9 +65,10 @@ const SECRET_RULES: SecretRule[] = [
   },
 ];
 
-// Invisible Unicode controls: tag chars (U+E0000-E007F), bidi overrides/isolates, zero-width controls, C0/C1 controls (except \n, \r, \t)
+// Invisible Unicode controls: tag chars (U+E0000-E007F), variation selectors supplement (U+E0100-E01EF),
+// variation selectors (U+FE00-FE0F), bidi overrides/isolates, zero-width & invisible formatters, C0/C1 controls (except \n, \r, \t)
 const INVISIBLE_UNICODE_REGEX =
-  /(?:[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\u061C\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F])|(?:\uDB40[\uDC00-\uDC7F])/g;
+  /(?:[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u3164\uFE00-\uFE0F\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F])|(?:\uDB40[\uDC00-\uDC7F\uDD00-\uDDEF])/g;
 
 export function stripInvisibleUnicode(text: string): string {
   return text.replace(INVISIBLE_UNICODE_REGEX, "");
@@ -115,7 +116,7 @@ export function sanitizeSingleLineText(text: string): string {
  * - Collapses newlines to single spaces so untrusted text cannot start new Markdown blocks.
  * - Escapes `\` first so subsequent escapes cannot be bypassed (e.g. `\\<`).
  * - Escapes `<`, `>`, `[`, `]`, backticks (blocks Dataview inline `$= ...` and fenced JS),
- *   and tilde fences `~~~` (blocks `~~~dataviewjs`).
+ *   tilde fences `~~~`, `%` (blocks Obsidian `%%` comment hiding), and `::` (blocks fake Dataview fields).
  */
 export function escapeMarkdownInline(text: string): string {
   const singleLine = sanitizeSingleLineText(text);
@@ -126,7 +127,19 @@ export function escapeMarkdownInline(text: string): string {
     .replace(/\[/g, "\\[")
     .replace(/\]/g, "\\]")
     .replace(/`/g, "\\`")
+    .replace(/%/g, "\\%")
+    .replace(/::/g, ":\\:")
     .replace(/~{3,}/g, (run) => run.replace(/~/g, "\\~"));
+}
+
+/**
+ * Encodes an already-validated http/https URL so it cannot break out of a Markdown `[label](<dest>)` link
+ * or inject remote images, wikilinks, or Dataview inline JS via parentheses, brackets, or backticks.
+ */
+export function markdownLinkDestination(safeHttpUrl: string): string {
+  return safeHttpUrl.replace(/[()[\]<>!`*_~$\\\s|]/g, (ch) =>
+    `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+  );
 }
 
 export function sanitizeHttpUrl(rawUrl: string | null | undefined): string | null {

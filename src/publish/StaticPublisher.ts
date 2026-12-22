@@ -44,6 +44,7 @@ export interface PublishOptions {
   outDir: string;
   storage: GardenStorage;
   fromDb?: boolean;
+  verifyCommitted?: boolean;
 }
 
 export interface PublishResult {
@@ -112,9 +113,25 @@ export async function publishStaticGarden(options: PublishOptions): Promise<Publ
   }
 
   const projectConfig = loadProjectConfig(options.rootDir);
-  const allPublicNotes = await options.storage.listNotes({ visibility: "public", limit: 5000 });
-  const allPrivateNotes = await options.storage.listNotes({ visibility: "private", limit: 5000 });
+  const { notes: allPublicNotes, excludedPrivateCount } =
+    await options.storage.exportAllNotesSnapshot({ visibility: "public" });
   const allowlist = loadPublishAllowlist(paths.stateDir);
+
+  // When --verify-committed is set (used by CI deploy on main push), ONLY export public notes
+  // whose exact SHA-256 matches the human-reviewed committed file in `./garden/<slug>.md`.
+  const notesToPublish = options.verifyCommitted
+    ? allPublicNotes.filter((note) => {
+        const committedPath = path.join(paths.notesDir, `${note.slug}.md`);
+        try {
+          const stat = fs.lstatSync(committedPath);
+          if (stat.isSymbolicLink() || !stat.isFile()) return false;
+          const committedBytes = fs.readFileSync(committedPath, "utf8");
+          return sha256Text(committedBytes) === sha256Text(note.bodyMd);
+        } catch {
+          return false;
+        }
+      })
+    : allPublicNotes;
 
   const parentDir = path.dirname(resolvedOut);
   fs.mkdirSync(parentDir, { recursive: true });
@@ -127,7 +144,7 @@ export async function publishStaticGarden(options: PublishOptions): Promise<Publ
     const manifestNotes: GardenManifestV1["notes"] = [];
     const stagedFilesForScan: Array<{ relPath: string; content: string }> = [];
 
-    for (const note of allPublicNotes) {
+    for (const note of notesToPublish) {
       assertValidSlug(note.slug);
       const relPath = `notes/${note.slug}.md`;
       const absNotePath = path.join(stagingDir, relPath);
@@ -216,7 +233,7 @@ export async function publishStaticGarden(options: PublishOptions): Promise<Publ
     return {
       outDir: resolvedOut,
       notesPublished: manifestNotes.length,
-      privateNotesSkipped: allPrivateNotes.length,
+      privateNotesSkipped: excludedPrivateCount,
       manifestPath: path.join(resolvedOut, "garden.json"),
     };
   } catch (err) {

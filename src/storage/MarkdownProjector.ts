@@ -27,21 +27,76 @@ export class MarkdownProjector {
   private readonly storage: GardenStorage;
   private readonly notesDir: string;
   private readonly proposalsDir: string;
+  private readonly lockDir: string;
   private readonly logger?: Logger;
 
   constructor(options: {
     storage: GardenStorage;
     notesDir: string;
     proposalsDir: string;
+    lockDir?: string;
     logger?: Logger;
   }) {
     this.storage = options.storage;
     this.notesDir = options.notesDir;
     this.proposalsDir = options.proposalsDir;
+    this.lockDir = options.lockDir ?? path.join(path.dirname(options.notesDir), ".digital-gardener");
     this.logger = options.logger;
   }
 
-  public async reconcilePending(): Promise<ProjectionSummary> {
+  /**
+   * Cross-process advisory lock preventing concurrent projectors or proposal commands
+   * from racing between disk-hash checks and atomic renames.
+   */
+  private async withWorkspaceLock<T>(fn: () => Promise<T>): Promise<T> {
+    fs.mkdirSync(this.lockDir, { recursive: true });
+    const lockPath = path.join(this.lockDir, "projector.lock");
+    const deadline = Date.now() + 10_000;
+    const staleMs = 60_000;
+
+    while (true) {
+      try {
+        const fd = fs.openSync(lockPath, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        break;
+      } catch (err: any) {
+        if (err?.code !== "EEXIST") throw err;
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for projector lock at ${lockPath}`);
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore lock cleanup error
+      }
+    }
+  }
+
+  public async reconcilePending(options: { retryFailed?: boolean } = {}): Promise<ProjectionSummary> {
+    return this.withWorkspaceLock(() => this.reconcilePendingLocked(options));
+  }
+
+  private async reconcilePendingLocked(options: { retryFailed?: boolean }): Promise<ProjectionSummary> {
     const summary: ProjectionSummary = {
       applied: 0,
       proposalsWritten: 0,
@@ -51,7 +106,9 @@ export class MarkdownProjector {
     };
 
     const resolvedGardenRoot = this.ensureResolvedRoot(this.notesDir);
-    const pending = await this.storage.getPendingOutbox();
+    const pending = await this.storage.getPendingOutbox({
+      includeFailed: options.retryFailed ?? false,
+    });
     if (pending.length === 0) return summary;
 
     // Group pending outbox items by noteId preserving ascending ID order
@@ -68,7 +125,7 @@ export class MarkdownProjector {
       let effectivePrevSlug = latest.previousSlug;
       let effectivePrevSlugHash = latest.previousExpectedHash;
 
-      // Reconcile interrupted predecessors BEFORE superseding them (prevents false conflicts on post-rename crashes)
+      // Reconcile interrupted predecessors BEFORE superseding them and persist reconciled hashes transactionally
       for (let i = 0; i < rows.length - 1; i += 1) {
         const pred = rows[i]!;
         if (pred.op === "upsert" && pred.desiredHash) {
@@ -88,11 +145,14 @@ export class MarkdownProjector {
               effectivePrevSlug = pred.targetSlug;
               effectivePrevSlugHash = pred.desiredHash;
             }
-            await this.storage.markOutboxApplied({
-              outboxId: pred.id,
+            await this.storage.reconcilePredecessorOutboxTx({
+              predOutboxId: pred.id,
+              successorOutboxId: latest.id,
               noteId,
               projectedHash: pred.desiredHash,
               projectedSlug: pred.targetSlug,
+              successorPrevSlug: effectivePrevSlug,
+              successorPrevSlugHash: effectivePrevSlugHash,
             });
             summary.applied += 1;
             continue;
@@ -226,6 +286,14 @@ export class MarkdownProjector {
       return "proposal_written";
     }
 
+    // Revalidate on-disk hash right before atomic replacement (defends against concurrent external edits)
+    const preWriteHash = this.readFileHashSafe(resolvedGardenRoot, targetPath);
+    if (preWriteHash !== currentDiskHash) {
+      this.writeProposalFile(entry.targetSlug, bodyMd);
+      await this.storage.markOutboxStatus(entry.id, "proposal_written");
+      return "proposal_written";
+    }
+
     this.atomicWriteExclusive(resolvedGardenRoot, targetPath, bodyMd);
 
     if (entry.previousSlug && entry.previousSlug !== entry.targetSlug) {
@@ -247,75 +315,97 @@ export class MarkdownProjector {
   }
 
   public async acceptProposal(slug: string): Promise<{ backupPath: string | null }> {
-    assertValidSlug(slug);
-    const proposals = await this.storage.listProposals();
-    const proposal = proposals.find((p) => p.slug === slug);
-    if (!proposal) {
-      throw new Error(`No pending proposal found for slug "${slug}"`);
-    }
+    return this.withWorkspaceLock(async () => {
+      assertValidSlug(slug);
+      const proposals = await this.storage.listProposals();
+      const proposal = proposals.find((p) => p.slug === slug);
+      if (!proposal) {
+        throw new Error(`No active pending proposal found for slug "${slug}"`);
+      }
 
-    const bodyMd = await this.storage.getNoteRevisionBody(proposal.noteId, proposal.noteVersion);
-    if (bodyMd === null) {
-      throw new Error(`Missing note revision for proposal "${slug}"`);
-    }
+      const activeNote = await this.storage.getNoteBySlugOrId(slug);
+      if (
+        !activeNote ||
+        activeNote.id !== proposal.noteId ||
+        activeNote.version !== proposal.noteVersion
+      ) {
+        throw new Error(`Proposal for "${slug}" is obsolete (note changed or deleted).`);
+      }
 
-    const resolvedGardenRoot = this.ensureResolvedRoot(this.notesDir);
-    const targetPath = this.resolveNoteFilePath(resolvedGardenRoot, slug);
-    const resolvedProposalsRoot = this.ensureResolvedRoot(this.proposalsDir);
+      const bodyMd = await this.storage.getNoteRevisionBody(proposal.noteId, proposal.noteVersion);
+      if (bodyMd === null) {
+        throw new Error(`Missing note revision for proposal "${slug}"`);
+      }
 
-    let backupPath: string | null = null;
-    if (fs.existsSync(targetPath)) {
-      this.assertNoSymlinkBelowRoot(resolvedGardenRoot, targetPath);
-      const existingContent = fs.readFileSync(targetPath, "utf8");
-      const backupName = `${slug}.backup.${Date.now()}.md`;
-      backupPath = path.join(resolvedProposalsRoot, backupName);
-      fs.writeFileSync(backupPath, existingContent, { encoding: "utf8", flag: "wx" });
-    }
+      const resolvedGardenRoot = this.ensureResolvedRoot(this.notesDir);
+      const targetPath = this.resolveNoteFilePath(resolvedGardenRoot, slug);
+      const resolvedProposalsRoot = this.ensureResolvedRoot(this.proposalsDir);
 
-    this.atomicWriteExclusive(resolvedGardenRoot, targetPath, bodyMd);
-    const desiredHash = proposal.desiredHash ?? sha256Text(bodyMd);
+      let backupPath: string | null = null;
+      if (fs.existsSync(targetPath)) {
+        this.assertNoSymlinkBelowRoot(resolvedGardenRoot, targetPath);
+        const existingContent = fs.readFileSync(targetPath, "utf8");
+        const backupName = `${slug}.backup.${Date.now()}.md`;
+        backupPath = path.join(resolvedProposalsRoot, backupName);
+        fs.writeFileSync(backupPath, existingContent, { encoding: "utf8", flag: "wx" });
+      }
 
-    const proposalFilePath = path.join(resolvedProposalsRoot, `${slug}.md`);
-    if (fs.existsSync(proposalFilePath)) {
-      fs.unlinkSync(proposalFilePath);
-    }
+      this.atomicWriteExclusive(resolvedGardenRoot, targetPath, bodyMd);
+      const desiredHash = proposal.desiredHash ?? sha256Text(bodyMd);
 
-    await this.storage.markOutboxApplied({
-      outboxId: proposal.outboxId,
-      noteId: proposal.noteId,
-      projectedHash: desiredHash,
-      projectedSlug: slug,
+      const proposalFilePath = path.join(resolvedProposalsRoot, `${slug}.md`);
+      if (fs.existsSync(proposalFilePath)) {
+        fs.unlinkSync(proposalFilePath);
+      }
+
+      await this.storage.markOutboxApplied({
+        outboxId: proposal.outboxId,
+        noteId: proposal.noteId,
+        projectedHash: desiredHash,
+        projectedSlug: slug,
+      });
+
+      return { backupPath };
     });
-
-    return { backupPath };
   }
 
   public async discardProposal(slug: string): Promise<void> {
-    assertValidSlug(slug);
-    const proposals = await this.storage.listProposals();
-    const proposal = proposals.find((p) => p.slug === slug);
-    if (!proposal) {
-      throw new Error(`No pending proposal found for slug "${slug}"`);
-    }
+    return this.withWorkspaceLock(async () => {
+      assertValidSlug(slug);
+      const proposals = await this.storage.listProposals();
+      const proposal = proposals.find((p) => p.slug === slug);
+      if (!proposal) {
+        throw new Error(`No active pending proposal found for slug "${slug}"`);
+      }
 
-    const resolvedGardenRoot = this.ensureResolvedRoot(this.notesDir);
-    const targetPath = this.resolveNoteFilePath(resolvedGardenRoot, slug);
-    const currentDiskHash = this.readFileHashSafe(resolvedGardenRoot, targetPath);
-    if (!currentDiskHash) {
-      throw new Error(`Cannot discard proposal: garden/${slug}.md does not exist on disk.`);
-    }
+      const activeNote = await this.storage.getNoteBySlugOrId(slug);
+      if (
+        !activeNote ||
+        activeNote.id !== proposal.noteId ||
+        activeNote.version !== proposal.noteVersion
+      ) {
+        throw new Error(`Proposal for "${slug}" is obsolete (note changed or deleted).`);
+      }
 
-    const resolvedProposalsRoot = this.ensureResolvedRoot(this.proposalsDir);
-    const proposalFilePath = path.join(resolvedProposalsRoot, `${slug}.md`);
-    if (fs.existsSync(proposalFilePath)) {
-      fs.unlinkSync(proposalFilePath);
-    }
+      const resolvedGardenRoot = this.ensureResolvedRoot(this.notesDir);
+      const targetPath = this.resolveNoteFilePath(resolvedGardenRoot, slug);
+      const currentDiskHash = this.readFileHashSafe(resolvedGardenRoot, targetPath);
+      if (!currentDiskHash) {
+        throw new Error(`Cannot discard proposal: garden/${slug}.md does not exist on disk.`);
+      }
 
-    await this.storage.markProposalDiscarded({
-      outboxId: proposal.outboxId,
-      noteId: proposal.noteId,
-      noteVersion: proposal.noteVersion,
-      diskHash: currentDiskHash,
+      const resolvedProposalsRoot = this.ensureResolvedRoot(this.proposalsDir);
+      const proposalFilePath = path.join(resolvedProposalsRoot, `${slug}.md`);
+      if (fs.existsSync(proposalFilePath)) {
+        fs.unlinkSync(proposalFilePath);
+      }
+
+      await this.storage.markProposalDiscarded({
+        outboxId: proposal.outboxId,
+        noteId: proposal.noteId,
+        noteVersion: proposal.noteVersion,
+        diskHash: currentDiskHash,
+      });
     });
   }
 
