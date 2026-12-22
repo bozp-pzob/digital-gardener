@@ -1,0 +1,444 @@
+#!/usr/bin/env node
+import { execSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Command } from "commander";
+import {
+  discoverGardenRoot,
+  getGardenPaths,
+  writeProjectConfig,
+  type ProjectConfig,
+} from "../core/config.js";
+import { assertValidSlug } from "../core/slug.js";
+import { addAndHarvestSource, refreshActiveSources } from "../sources/harvest.js";
+import { GardenStorage } from "../storage/GardenStorage.js";
+import { MarkdownProjector } from "../storage/MarkdownProjector.js";
+import { createLogger } from "./logger.js";
+
+const GITIGNORE_REQUIRED_ENTRIES = [
+  ".digital-gardener/",
+  "*.sqlite",
+  "*.sqlite-wal",
+  "*.sqlite-shm",
+  ".garden-proposals/",
+  ".env*",
+];
+
+function detectGitHubGardenId(rootDir: string): string {
+  try {
+    const remote = execSync("git config --get remote.origin.url", {
+      cwd: rootDir,
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+    }).trim();
+    const match = remote.match(/github\.com[:/]([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?$/i);
+    if (match) {
+      return `github:${match[1]}/${match[2]}`;
+    }
+  } catch {
+    // not a git repo or no GitHub origin
+  }
+  return `local/${path.basename(rootDir)}`;
+}
+
+function ensureSafeGitignore(rootDir: string): void {
+  const gitignorePath = path.join(rootDir, ".gitignore");
+  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf8") : "";
+  const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+  const toAdd = GITIGNORE_REQUIRED_ENTRIES.filter((entry) => !existingLines.has(entry));
+  if (toAdd.length === 0) return;
+  const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+  fs.writeFileSync(gitignorePath, `${existing}${prefix}${toAdd.join("\n")}\n`, "utf8");
+}
+
+function requireGardenRoot(explicitDir?: string): string {
+  const root = discoverGardenRoot(process.cwd(), explicitDir);
+  if (!root) {
+    throw new Error(
+      'No Digital Gardener workspace found. Run "digital-gardener init" first or pass --dir <path>.'
+    );
+  }
+  return root;
+}
+
+export function buildProgram(): Command {
+  const program = new Command();
+
+  program
+    .name("digital-gardener")
+    .description("Local-first CLI that compiles URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes.")
+    .version("1.0.0")
+    .option("--dir <path>", "Explicit garden workspace directory")
+    .option("--verbose", "Enable verbose diagnostic logs to stderr", false);
+
+  program
+    .command("init")
+    .description("Initialize a new Digital Gardener workspace (zero API keys required)")
+    .option("--title <title>", "Garden title")
+    .option("--homepage <url>", "Public homepage URL for static publishing")
+    .action(async (cmdOpts: { title?: string; homepage?: string }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = path.resolve(globalOpts.dir ?? process.cwd());
+      const paths = getGardenPaths(rootDir);
+
+      fs.mkdirSync(paths.stateDir, { recursive: true });
+      fs.mkdirSync(paths.notesDir, { recursive: true });
+      ensureSafeGitignore(rootDir);
+
+      if (!fs.existsSync(paths.configPath)) {
+        const config: ProjectConfig = {
+          id: detectGitHubGardenId(rootDir),
+          title: cmdOpts.title ?? path.basename(rootDir),
+          description: "Continuously cultivated Markdown knowledge garden.",
+          ...(cmdOpts.homepage ? { homepage: cmdOpts.homepage } : {}),
+        };
+        writeProjectConfig(rootDir, config);
+      }
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+      await storage.close();
+
+      logger.success(`Initialized Digital Gardener workspace at ${rootDir}`);
+      logger.info(`  Config:   ${paths.configPath}`);
+      logger.info(`  Database: ${paths.dbPath}`);
+      logger.info(`  Notes:    ${paths.notesDir}`);
+    });
+
+  program
+    .command("add <target>")
+    .description("Add and harvest a URL, RSS/Atom feed, or github:owner/repo (projects zero-key clippings immediately)")
+    .option("--allow-http", "Allow plain http:// URLs (still enforces public IP allowlist)", false)
+    .action(async (target: string, cmdOpts: { allowHttp?: boolean }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+      try {
+        const projector = new MarkdownProjector({
+          storage,
+          notesDir: paths.notesDir,
+          proposalsDir: paths.proposalsDir,
+          logger,
+        });
+
+        const result = await addAndHarvestSource({
+          rawTarget: target,
+          storage,
+          projector,
+          logger,
+          allowHttp: cmdOpts.allowHttp,
+        });
+
+        logger.success(
+          `Harvested ${result.source.name} (${result.source.type}, ${result.source.visibility}): ${result.harvest.newRevisions} new revision(s), ${result.harvest.unchangedItems} unchanged.`
+        );
+        logger.info(
+          `Projected ${result.projection.applied} note(s) into ${paths.notesDir}` +
+            (result.projection.proposalsWritten > 0
+              ? ` (${result.projection.proposalsWritten} proposal(s) written to .garden-proposals/)`
+              : "")
+        );
+
+        for (const hint of result.hintedFeedUrls) {
+          logger.info(`Hint: this page advertises a feed — add it explicitly with: digital-gardener add rss:${hint}`);
+        }
+      } finally {
+        await storage.close();
+      }
+    });
+
+  program
+    .command("search <query>")
+    .description("Search compiled notes and/or harvested items locally via SQLite FTS5 (zero LLM required)")
+    .option("--scope <scope>", "Search scope: notes | items | all", "notes")
+    .option("--limit <n>", "Maximum results (1-50)", "10")
+    .option("--json", "Output JSON to stdout", false)
+    .action(async (query: string, cmdOpts: { scope: string; limit: string; json?: boolean }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+
+      const scope =
+        cmdOpts.scope === "items" || cmdOpts.scope === "all" ? cmdOpts.scope : "notes";
+      const limit = Number.parseInt(cmdOpts.limit, 10);
+
+      const storage = new GardenStorage(paths.dbPath, { readOnly: true });
+      await storage.open();
+      try {
+        const hits = await storage.search(query, { scope, limit });
+        if (cmdOpts.json) {
+          process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
+          return;
+        }
+        if (hits.length === 0) {
+          logger.info("No matches found.");
+          return;
+        }
+        for (const hit of hits) {
+          const prefix = hit.type === "note" ? `[${hit.kind}:${hit.slug}]` : `[item:${hit.id.slice(0, 8)}]`;
+          process.stdout.write(`${prefix} ${hit.title}\n  ${hit.snippet}\n`);
+        }
+      } finally {
+        await storage.close();
+      }
+    });
+
+  program
+    .command("status")
+    .description("Show active sources, uncompiled backlog, notes, and pending proposals")
+    .option("--json", "Output JSON to stdout", false)
+    .action(async (cmdOpts: { json?: boolean }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+
+      const storage = new GardenStorage(paths.dbPath, { readOnly: true });
+      await storage.open();
+      try {
+        const status = await storage.getStatus();
+        if (cmdOpts.json) {
+          process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+          return;
+        }
+        process.stdout.write(
+          [
+            `Workspace: ${rootDir}`,
+            `Sources:   ${status.sources.active} active (url: ${status.sources.byType.url}, rss: ${status.sources.byType.rss}, github: ${status.sources.byType.github})`,
+            `Items:     ${status.items.total} items, ${status.items.revisions} revisions (${status.items.uncompiledRevisions} waiting to compile, ${status.items.quarantinedRevisions} quarantined)`,
+            `Notes:     ${status.notes.active} active (${status.notes.clippings} clippings, ${status.notes.evergreen} evergreen)`,
+            `Proposals: ${status.proposals.pending} pending`,
+            `Outbox:    ${status.outbox.pending} pending, ${status.outbox.failed} failed`,
+          ].join("\n") + "\n"
+        );
+      } finally {
+        await storage.close();
+      }
+    });
+
+  const proposalsCmd = program
+    .command("proposals")
+    .description("Manage human-edit conflict proposals in .garden-proposals/");
+
+  proposalsCmd
+    .command("list")
+    .description("List pending proposals")
+    .action(async () => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+
+      const storage = new GardenStorage(paths.dbPath, { readOnly: true });
+      await storage.open();
+      try {
+        const proposals = await storage.listProposals();
+        if (proposals.length === 0) {
+          logger.info("No pending proposals.");
+          return;
+        }
+        for (const p of proposals) {
+          process.stdout.write(
+            `${p.slug} (v${p.noteVersion}) -> .garden-proposals/${p.slug}.md\n`
+          );
+        }
+      } finally {
+        await storage.close();
+      }
+    });
+
+  proposalsCmd
+    .command("accept <slug>")
+    .description("Back up your human-edited file and apply the proposed note update")
+    .action(async (slug: string) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+      assertValidSlug(slug);
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+      try {
+        const projector = new MarkdownProjector({
+          storage,
+          notesDir: paths.notesDir,
+          proposalsDir: paths.proposalsDir,
+          logger,
+        });
+        const { backupPath } = await projector.acceptProposal(slug);
+        logger.success(`Accepted proposal for garden/${slug}.md`);
+        if (backupPath) {
+          logger.info(`Previous file backed up to ${backupPath}`);
+        }
+      } finally {
+        await storage.close();
+      }
+    });
+
+  proposalsCmd
+    .command("discard <slug>")
+    .description("Keep your human-edited file and silence this proposal until the next note version")
+    .action(async (slug: string) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+      assertValidSlug(slug);
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+      try {
+        const projector = new MarkdownProjector({
+          storage,
+          notesDir: paths.notesDir,
+          proposalsDir: paths.proposalsDir,
+          logger,
+        });
+        await projector.discardProposal(slug);
+        logger.success(`Discarded proposal for garden/${slug}.md (your local edits were preserved).`);
+      } finally {
+        await storage.close();
+      }
+    });
+
+  program
+    .command("rollback <slug>")
+    .description("Create a new monotonic revision restoring a note to a previous version")
+    .requiredOption("--to-version <n>", "Historical version number to restore")
+    .action(async (slug: string, cmdOpts: { toVersion: string }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+      assertValidSlug(slug);
+
+      const version = Number.parseInt(cmdOpts.toVersion, 10);
+      if (!Number.isInteger(version) || version < 1) {
+        throw new Error(`Invalid --to-version "${cmdOpts.toVersion}"`);
+      }
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+      try {
+        const updated = await storage.rollbackNoteToVersion(slug, version);
+        const projector = new MarkdownProjector({
+          storage,
+          notesDir: paths.notesDir,
+          proposalsDir: paths.proposalsDir,
+          logger,
+        });
+        await projector.reconcilePending();
+        logger.success(`Rolled back "${slug}" to version ${version} (recorded as new version ${updated.version}).`);
+      } finally {
+        await storage.close();
+      }
+    });
+
+  program
+    .command("refresh")
+    .description("Re-fetch all active sources and update deterministic clippings (zero LLM required)")
+    .option("--allow-http", "Allow plain http:// URLs (still enforces public IP allowlist)", false)
+    .action(async (cmdOpts: { allowHttp?: boolean }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+      try {
+        const projector = new MarkdownProjector({
+          storage,
+          notesDir: paths.notesDir,
+          proposalsDir: paths.proposalsDir,
+          logger,
+        });
+        const res = await refreshActiveSources({
+          storage,
+          projector,
+          logger,
+          allowHttp: cmdOpts.allowHttp,
+        });
+        logger.success(
+          `Refreshed ${res.refreshedSources} source(s): ${res.totalNewRevisions} new revision(s), ${res.projection.applied} note(s) projected.`
+        );
+      } finally {
+        await storage.close();
+      }
+    });
+
+  program
+    .command("doctor")
+    .description("Reconcile pending projections, rebuild FTS5 indexes, or recover expired compiler leases")
+    .option("--reconcile", "Replay pending projection_outbox rows", false)
+    .option("--rebuild-fts", "Rebuild and integrity-check SQLite FTS5 indexes", false)
+    .option("--recover-leases", "Mark expired in_progress compiler leases as abandoned", false)
+    .action(
+      async (cmdOpts: {
+        reconcile?: boolean;
+        rebuildFts?: boolean;
+        recoverLeases?: boolean;
+      }) => {
+        const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+        const logger = createLogger({ verbose: globalOpts.verbose });
+        const rootDir = requireGardenRoot(globalOpts.dir);
+        const paths = getGardenPaths(rootDir);
+
+        const runAll = !cmdOpts.reconcile && !cmdOpts.rebuildFts && !cmdOpts.recoverLeases;
+        const storage = new GardenStorage(paths.dbPath);
+        await storage.open();
+        try {
+          if (runAll || cmdOpts.recoverLeases) {
+            const recovered = await storage.recoverExpiredLeases();
+            logger.info(`Recovered ${recovered} expired compiler lease(s).`);
+          }
+          if (runAll || cmdOpts.reconcile) {
+            const projector = new MarkdownProjector({
+              storage,
+              notesDir: paths.notesDir,
+              proposalsDir: paths.proposalsDir,
+              logger,
+            });
+            const summary = await projector.reconcilePending();
+            logger.info(
+              `Outbox reconcile: ${summary.applied} applied, ${summary.proposalsWritten} proposal(s), ${summary.superseded} superseded, ${summary.failed} failed.`
+            );
+          }
+          if (runAll || cmdOpts.rebuildFts) {
+            await storage.rebuildFts();
+            logger.success("FTS5 indexes rebuilt and passed integrity-check.");
+          }
+        } finally {
+          await storage.close();
+        }
+      }
+    );
+
+  return program;
+}
+
+function isDirectCliInvocation(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectCliInvocation()) {
+  buildProgram()
+    .parseAsync(process.argv)
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[error] ${msg}\n`);
+      process.exitCode = 1;
+    });
+}

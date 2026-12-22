@@ -1,9 +1,12 @@
-/node_modules/
-.env
-data/discord-raw.sqlite
-*/node_modules/
+node_modules/
 dist/
-frontend/build/
-frontend/public/
-# Lock files - this project uses npm, not yarn
-yarn.lock
+.digital-gardener/
+.garden-proposals/
+dist-garden/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+.DS_Store
+*.tgz
