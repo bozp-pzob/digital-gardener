@@ -48,9 +48,7 @@ export class RawDataExporter {
   constructor(config: RawDataExporterConfig) {
     this.storage = config.storage;
     this.source = config.source;
-    // Ensure base output path exists
     this.outputPath = config.outputPath;
-    this.ensureDirectoryExists(this.outputPath); 
   }
 
   /**

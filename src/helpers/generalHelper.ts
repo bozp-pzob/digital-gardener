@@ -88,7 +88,7 @@ export const isValidArray = (value: any): value is any[] => {
  * @param retries - Number of times to retry Function call
  * @returns A promise that is the operation response sent in
  */
-export const retryOperation = async (operation: () => Promise<any>, retries = MAX_RETRIES): Promise<any> => {
+export const retryOperation = async <T>(operation: () => Promise<T>, retries = MAX_RETRIES): Promise<T> => {
     for (let i = 0; i < retries; i++) {
       try {
         return await operation();

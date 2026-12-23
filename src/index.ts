@@ -29,6 +29,16 @@ dotenv.config();
      * --output/-o: Output directory path
      */
     const args = process.argv.slice(2);
+    if (args.includes("--help") || args.includes("-h")) {
+      console.log(`Usage: npm start -- [--source=sources.json] [--output=./] [--onlyFetch] [--onlyGenerate]
+  --check-config  Load plugins and check dependencies without running the pipeline
+  npm run historical -- --help  Show backfill options
+  npm run garden -- --help      Show garden commands`);
+      return;
+    }
+    if (args[0] && !args[0].startsWith("-")) {
+      throw new Error("Unknown collection argument. See npm start -- --help or npm run garden -- --help.");
+    }
     let sourceFile = "sources.json";
     let runOnce = false;
     let onlyFetch = false;
@@ -37,7 +47,7 @@ dotenv.config();
     
     args.forEach(arg => {
       if (arg.startsWith('--source=')) {
-        sourceFile = arg.split('=')[1];
+        sourceFile = arg.slice("--source=".length);
       }
       if (arg === '--onlyGenerate' || arg === '--onlyGenerate=true') {
         onlyGenerate = true;
@@ -50,7 +60,7 @@ dotenv.config();
         onlyFetch = false;
       }
       if (arg.startsWith('--output=') || arg.startsWith('-o=')) {
-        outputPath = arg.split('=')[1];
+        outputPath = arg.slice(arg.indexOf('=') + 1);
       }
     });
 
@@ -118,6 +128,11 @@ dotenv.config();
         storage: storageConfigs
     });
     
+    if (args.includes("--check-config")) {
+      console.log(`Loaded ${sourceFile}: ${sourceConfigs.length} sources, ${enricherConfigs.length} enrichers, ${generatorConfigs.length} generators.`);
+      return;
+    }
+
     /**
      * Configure output paths for all generators
      * This ensures summaries are saved to the specified location
@@ -140,10 +155,10 @@ dotenv.config();
      * Initialize storage plugins and register them with the aggregator
      * Currently only one storage plugin is supported
      */
-    storageConfigs.forEach(async (storage : any) => {
-      await storage.instance.init();
-      aggregator.registerStorage(storage.instance);
-    });
+    for (const { instance } of storageConfigs) {
+      await instance.init();
+      aggregator.registerStorage(instance);
+    }
 
     /**
      * Set up data collection schedules for each source
@@ -153,7 +168,7 @@ dotenv.config();
       for (const config of sourceConfigs) {
         await aggregator.fetchAndStore(config.instance.name);
   
-        setInterval(() => {
+        if (!runOnce && config.interval && config.interval > 0) setInterval(() => {
           aggregator.fetchAndStore(config.instance.name);
         }, config.interval);
       }
@@ -167,7 +182,7 @@ dotenv.config();
       for (const generator of generatorConfigs) {
         await generator.instance.generateContent();
 
-        setInterval(() => {
+        if (!runOnce && generator.interval && generator.interval > 0) setInterval(() => {
           generator.instance.generateContent();
         }, generator.interval);
       }
@@ -184,9 +199,7 @@ dotenv.config();
      */
     const shutdown = async () => {
       console.log("Shutting down...");
-      storageConfigs.forEach(async (storage : any) => {
-        await storage.close();
-      });
+      await Promise.all(storageConfigs.map(({ instance }) => instance.close()));
       process.exit(0);
     };
 

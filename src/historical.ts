@@ -222,10 +222,10 @@ Options:
      * Register storage plugins with aggregator
      * Note: Enrichers are NOT registered here - they run after generators produce summaries
      */
-    storageConfigs.forEach(async (storage : any) => {
-      await storage.instance.init();
-      aggregator.registerStorage(storage.instance);
-    });
+    for (const { instance } of storageConfigs) {
+      await instance.init();
+      aggregator.registerStorage(instance);
+    }
 
     /**
      * Set up date filtering based on command line arguments
@@ -366,13 +366,11 @@ Options:
     if (!onlyFetch) {
       if (filter.filterType || (filter.after && filter.before)) {
         for (const generator of generatorConfigs) {
-          await generator.instance.storage.init();
           await callbackDateRangeLogic(filter, (dateStr:string) => generator.instance.generateAndStoreSummary(dateStr));
         }
       } else {
         logger.info(`Creating summary for date ${dateStr}`);
         for (const generator of generatorConfigs) {
-          await generator.instance.storage.init();
           await generator.instance.generateAndStoreSummary(dateStr);
         }
       }
@@ -411,9 +409,7 @@ Options:
      * This ensures all storage connections are properly closed
      */
     logger.info("Shutting down...");
-    storageConfigs.forEach(async (storage : any) => {
-      await storage.close();
-    });
+    await Promise.all(storageConfigs.map(({ instance }) => instance.close()));
     process.exit(0);
   } catch (error) {
     console.error("Error initializing the content aggregator:", error);

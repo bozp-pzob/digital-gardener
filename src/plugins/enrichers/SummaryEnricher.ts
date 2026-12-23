@@ -10,13 +10,13 @@
 import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
-import { ContentItem, EnricherPlugin } from "@types";
+import { ContentItem, EnricherPlugin } from "../../types";
 import {
   loadDirectoryModules,
   loadItems,
   loadProviders,
-} from "@helpers/configHelper";
-import { logger } from "@helpers/cliHelper";
+} from "../../helpers/configHelper";
+import { logger } from "../../helpers/cliHelper";
 
 interface ContentMessage {
   text: string;

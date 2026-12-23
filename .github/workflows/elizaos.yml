@@ -81,7 +81,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '23' # Or your preferred Node.js version
+          node-version: '22' # Or your preferred Node.js version
           
       - name: Process secrets securely
         run: |

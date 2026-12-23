@@ -44,7 +44,8 @@ export const loadDirectoryModules = async (directory : string): Promise<Record<s
     try {
         const moduleExports = await import(modulePath);
         const className = file.replace(extension, "");
-        classes[className] = moduleExports.default || moduleExports[className];
+        classes[className] = typeof moduleExports.default === "function"
+          ? moduleExports.default : moduleExports[className];
     } catch (importError: any) {
          logger.error(`Failed to import module ${modulePath}: ${importError.message}`);
     }

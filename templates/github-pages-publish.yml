@@ -1,0 +1,140 @@
+# Digital Gardener — 3-Job Hardened GitHub Pages Workflow Template
+# 1. `build` (read-only repo perms; installs CLI with NO secrets; refreshes only on schedule/dispatch; exports ONLY public dist-garden/)
+# 2. `open-pr` (scheduled/dispatch runs; zero secrets; never runs Node/npm) copies public notes from dist-garden/notes/ into garden/ and opens a review PR
+# 3. `deploy` (push to main only; zero secrets; never fetches) publishes strictly notes matching committed garden/*.md to GitHub Pages
+
+name: Digital Gardener Publish
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "garden/**"
+      - "garden.config.json"
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22.12.0"
+
+      # Install CLI in an isolated step with ZERO secrets in env
+      - name: Install digital-gardener CLI (no secrets)
+        run: npm install -g digital-gardener@2.0.0
+
+      - name: Restore public SQLite cache
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: .digital-gardener/garden.sqlite
+          key: dg-sqlite-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            dg-sqlite-${{ runner.os }}-
+
+      # Only fetch/update on scheduled or manual runs — NEVER on push to main!
+      # Note: Do NOT configure private repositories in public CI workflows.
+      - name: Refresh public sources (schedule/dispatch only)
+        if: github.event_name != 'push'
+        env:
+          # Optional fine-grained public read-only token for GitHub API rate limits (never write-scoped GITHUB_TOKEN)
+          DIGITAL_GARDENER_GITHUB_TOKEN: ${{ secrets.DIGITAL_GARDENER_GITHUB_TOKEN }}
+          # Optional: uncomment both lines below to enable hosted evergreen compilation in CI
+          # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          digital-gardener init
+          digital-gardener update --max-requests 15
+          # With hosted LLM: digital-gardener update --provider openai --model gpt-4o-mini --max-requests 15
+
+      # Build strictly public static output; on push to main, verify every exported note matches committed garden/<slug>.md
+      - name: Publish public static garden
+        run: |
+          digital-gardener init
+          if [ "${{ github.event_name }}" = "push" ]; then
+            digital-gardener publish --out ./dist-garden --verify-committed --from-db
+          else
+            digital-gardener publish --out ./dist-garden
+          fi
+
+      # Upload ONLY public dist-garden/ (never raw garden/ or .digital-gardener/)
+      - name: Upload public garden bundle
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: digital-garden-public
+          path: dist-garden/
+          retention-days: 7
+
+  open-pr:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download public garden bundle
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: digital-garden-public
+          path: dist-garden
+
+      # Sync ONLY reviewed public notes from dist-garden/notes/ into garden/ for PR review
+      - name: Sync public notes into garden/
+        run: |
+          mkdir -p garden
+          rm -f garden/*.md
+          if compgen -G "dist-garden/notes/*.md" > /dev/null; then
+            cp dist-garden/notes/*.md garden/
+          fi
+
+      - name: Open review Pull Request
+        uses: peter-evans/create-pull-request@67ccf781d68cd99b580ae25a5c18a1cc84ffff1f # v7.0.6
+        with:
+          branch: digital-gardener/scheduled-update
+          commit-message: "chore(garden): scheduled public garden update"
+          title: "Digital Gardener: Scheduled Knowledge Update"
+          body: "Review newly harvested/compiled public Markdown notes in `garden/` before merging to deploy to GitHub Pages."
+          add-paths: |
+            garden/
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Download public garden bundle
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: digital-garden-public
+          path: dist-garden
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: dist-garden
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

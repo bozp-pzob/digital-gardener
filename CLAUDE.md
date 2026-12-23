@@ -1,193 +1,35 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for coding agents working in `digital-gardener` (v2.0).
 
 ## Project Overview
 
-Digital Gardener is a modular TypeScript system that cultivates and curates content from multiple sources, enriching it with AI and organizing it through a plugin architecture.
+Digital Gardener is a local-first TypeScript CLI (Node.js ≥ 22.12, ESM garden CLI and CommonJS collection runners) that compiles URLs, RSS/Atom feeds, and public GitHub repos into living, citation-grounded Markdown notes (`./garden/`), backed by an append-only SQLite ledger with synchronized FTS5 search, a read-only stdio MCP server, and a static GitHub Pages publisher compatible with `digitalgardener.io/explore`.
 
-## Common Commands
-
-### Main Application
-```bash
-# Build and run production
-npm run build && npm start
-
-# Development mode
-npm run dev
-
-# Historical data collection
-npm run historical
-
-# Run with specific configuration
-npm start -- --source=discord-raw.json --output=./custom-output
-
-# Historical data for date range
-npm run historical -- --source=elizaos.json --after=2024-01-10 --before=2024-01-16
-
-# Channel discovery
-npm run discover-channels
-
-# Update configs from checklist
-npm run update-configs
-
-# User identity workflow (recommended order)
-npm run build-user-index                                # 1. Build global user index
-npm run fetch-avatars -- --update-index                 # 2. Generate avatar URLs and update index
-npm run enrich-nicknames -- --all --use-index          # 3. Enrich all JSONs from index (fast!)
-
-# Alternative: Enrich without building index first (slower, queries DB each time)
-npm run enrich-nicknames -- --date=2026-01-12           # Single date from DB
-npm run enrich-nicknames -- --from=2026-01-01 --to=2026-01-12  # Date range from DB
-npm run enrich-nicknames -- --all                       # All JSON files from DB
-npm run enrich-nicknames -- --all --dry-run            # Preview without writing
-
-# Build/rebuild user index
-npm run build-user-index                                # Generate data/discord/user-index.json
-npm run build-user-index -- --output=./custom.json     # Custom output path
-npm run build-user-index -- --dry-run                  # Preview without writing
-```
-
-### HTML Frontend (in html/ directory)
-```bash
-# Development server
-npm run dev
-
-# Build for production
-npm run build
-
-# Type checking
-npm run check
-
-# Database operations
-npm run db:push
-```
-
-### AutoDoc (in autodoc/ directory)
-```bash
-# Generate documentation
-npm run autodoc
-
-# Development mode
-npm run autodoc:dev
-
-# Formatting
-npm run lint && npm run format
-```
-
-## Architecture
-
-### Plugin System
-The system uses five plugin types:
-- **Sources** (`src/plugins/sources/`) - Data collection (Discord, GitHub, APIs)
-- **AI Providers** (`src/plugins/ai/`) - OpenAI/OpenRouter integration
-- **Enrichers** (`src/plugins/enrichers/`) - Content enhancement (topics, images)
-- **Generators** (`src/plugins/generators/`) - Summary generation
-- **Storage** (`src/plugins/storage/`) - SQLite with encryption
-
-### Core Components
-- **ContentAggregator** (`src/aggregator/ContentAggregator.ts`) - Main orchestration engine
-- **HistoricalAggregator** (`src/aggregator/HistoricalAggregator.ts`) - Historical data processing
-- **Types** (`src/types.ts`) - Comprehensive type definitions including plugin interfaces
-
-### Configuration
-JSON configuration files in `config/` directory:
-- `sources.json` - Default configuration
-- `elizaos2.json` - Unified ElizaOS configuration (Discord + GitHub + Codex analytics)
-- `hyperfy-discord.json` - Specialized configuration for Hyperfy Discord
-
-Each config contains: `settings`, `sources`, `ai`, `enrichers`, `storage`, `generators` arrays.
-
-### Environment Variables
-Required in `.env`: `DISCORD_TOKEN`, `DISCORD_GUILD_ID`, `OPENAI_API_KEY`, `USE_OPENROUTER`, `CODEX_API_KEY`
-
-## Data Sources
-- Discord (raw messages, channels, announcements)
-- GitHub (stats, general data)
-- Crypto analytics (Codex, CoinGecko, Solana)
-- Generic REST APIs
-
-## Development Structure
-```
-src/
-├── aggregator/     # Core engines
-├── plugins/        # All plugin implementations
-├── helpers/        # Utilities (cache, config, date, file, prompt)
-└── types.ts        # Type definitions
-```
-
-The system supports specialized modes: `--onlyFetch` (no AI processing), `--onlyGenerate` (process existing data), and configurable output directories.
-
-## Channel Management System
-
-Unified TypeScript CLI (`scripts/channels.ts`) for Discord channel discovery and management:
+## Commands
 
 ```bash
-# Discovery & Analysis
-npm run channels -- discover                # Fetch channels from Discord (or raw data if no token)
-npm run channels -- analyze                 # Run LLM analysis on channels needing it
-npm run channels -- analyze --all           # Re-analyze all channels
-npm run channels -- analyze --channel=ID    # Analyze single channel
-npm run channels -- propose                 # Generate PR markdown with config changes
-
-# Query Commands
-npm run channels -- list [--tracked|--active|--muted|--quiet]
-npm run channels -- show <channelId>
-npm run channels -- stats
-
-# Management Commands
-npm run channels -- track <channelId>
-npm run channels -- untrack <channelId>
-npm run channels -- mute <channelId>
-npm run channels -- unmute <channelId>
-
-# Registry Commands
-npm run channels -- build-registry          # Backfill from discordRawData
+npm run typecheck   # Strict tsc --noEmit (must exit 0)
+npm run build       # Strict tsc -> dist/
+npm test            # Vitest suite (security, storage/projector, sources, compiler, MCP/publish)
 ```
 
-### Workflow
-```bash
-npm run channels -- discover   # Fetch channels
-npm run channels -- analyze    # Run LLM analysis (TRACK/MAYBE/SKIP)
-npm run channels -- propose    # Generate PR markdown
-```
+The trusted collection runners in `src/index.ts` and `src/historical.ts` use the original plugin system and dotenv. The garden CLI must keep its separate security boundary. Its legacy importer reads SQLite and declarative source metadata only.
 
-### Data Storage
-- **DiscordChannelRegistry** (`src/plugins/storage/DiscordChannelRegistry.ts`) - SQLite table for channel metadata
-- Tracks: name/topic/category changes, activity history, AI recommendations, muted state
-- GitHub Action runs monthly to analyze channels and create draft PRs
+## Garden CLI Architecture Invariants (Do Not Break)
 
-## User Identity Systems
-
-### Nickname to Username Mapping
-Enriches Discord summary JSON files with nickname-to-username mappings for data visualization and analytics:
-- **Purpose**: Maps human-readable Discord nicknames (e.g., "Shaw", "jin") to Discord user IDs and usernames for programmatic analysis
-- **Data Source**: Can use either raw Discord logs from SQLite (slower) or global user index (faster, recommended)
-- **Temporal Correctness**: When using `--use-index`, maps the correct nickname for each specific date (e.g., "The Light" on 2025-12-15 vs "The Void" on 2026-01-11 for same user)
-- **Deterministic Matching**: Uses raw log user dictionaries for fast, reliable mapping without LLM overhead
-- **Conflict Resolution**: Handles duplicate nicknames using role hierarchy (God > Partner > Core Dev > Contributor > Verified) and message count
-- **Adversarial Protection**: Validates nicknames for common words, special characters, and potential injection patterns
-- **Output Format**: Adds top-level `nicknameMap` field to each JSON with structure: `{"nickname": {"id": "snowflake", "username": "user", "roles": [...]}}`
-- **Safety Documentation**: See `scripts/NICKNAME-MAPPING-SAFETY.md` for adversarial risks and safe usage patterns
-- **Validation Warnings**: Reports risky nicknames (short names, special chars, security risks) during enrichment
-
-### Global User Index
-Builds a comprehensive user index tracking Discord users, their nickname history, and activity patterns:
-- **Purpose**: Single source of truth for all Discord users with complete nickname change history across time
-- **Output**: `data/discord/user-index.json` containing all users keyed by Discord snowflake ID
-- **Nickname History**: Tracks when users changed nicknames with exact date ranges for each nickname period
-- **User Profile**: Each user includes username, current displayName, roles (union of all roles ever seen), first/last seen dates, total message count, and per-channel activity
-- **Nickname Index**: Reverse lookup from nickname to user IDs - identifies conflicts where multiple users share the same nickname
-- **Avatar URLs**: Populated with default Discord avatars calculated from user IDs (6 possible default avatars distributed evenly)
-- **Statistics**: Reports total users (2844+), unique nicknames (2917+), conflicting nicknames (35+), and users who changed nicknames (94+)
-- **Use Case**: Data visualization applications can use this as primary data source, querying by user ID for consistent identity across nickname changes
-
-### Avatar URL Generation
-Generates Discord avatar URLs for all users without requiring API calls:
-- **Default Avatars**: Calculates which default avatar each user has based on their Discord user ID using formula `(user_id >> 22) % 6`
-- **Output Files**:
-  - `data/discord/avatars.json` - Full data with user info and avatar URLs (601KB)
-  - `data/discord/avatars-urls.txt` - Plain text list of URLs, one per line (easy to copy)
-- **Distribution**: Discord's 6 default avatars are evenly distributed (~16-17% each)
-- **Update Index**: Use `--update-index` flag to populate `avatarUrl` field in user-index.json
-- **Custom Avatars**: For actual custom avatars, would need to fetch from Discord API with bot token to get avatar hashes
+1. **Strict `stderr`-only diagnostics:** Never write logs to `process.stdout` (reserved for `--json` output and MCP stdio JSON-RPC).
+2. **Authoritative SQLite ledger (`src/storage/GardenStorage.ts`):**
+   - Always enable `PRAGMA trusted_schema = OFF`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`.
+   - Writers additionally set `PRAGMA recursive_triggers = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA secure_delete = ON`.
+   - `item_revisions`, `note_revisions`, `note_citations`, and `note_edges` are strictly append-only (enforced by triggers). Never run `INSERT OR REPLACE` against them.
+   - `notes_fts` is backed by `active_notes_view` so `rebuild` excludes soft-deleted rows.
+   - Read-only MCP opens SQLite with `OPEN_READONLY` and never runs migrations or outbox replay.
+3. **Crash-safe projection (`src/storage/MarkdownProjector.ts`):**
+   - All `./garden/<slug>.md` writes flow through `projection_outbox` with atomic `wx` + `fsync` + `rename`.
+   - Never overwrite human-modified files; write conflicts to `.garden-proposals/<slug>.md`.
+4. **Security boundaries (`src/core/`):**
+   - All untrusted source fetches MUST use `safeFetch` (`ipaddr.js` unicast allowlist, IP-literal + DNS check, direct `undici.Agent`, max 3 redirects, no `https→http` downgrade, post-decompression cap). Never use `rss-parser`'s `parseURL()`.
+   - Never add `dotenv` or load `.env` from CWD. Never allow `garden.config.json` to specify `llm` or `baseURL`. Pin `OPENAI_API_KEY` to `api.openai.com`, `OPENROUTER_API_KEY` to `openrouter.ai`, and `DIGITAL_GARDENER_GITHUB_TOKEN` to `api.github.com`.
+   - Always escape untrusted inline text with `escapeMarkdownInline` (`\` first, newlines collapsed, HTML/backticks/tildes/brackets escaped).
+   - `StaticPublisher` exports strictly from DB `visibility = 'public'` snapshots into a staging dir, scans exact staged bytes for secrets, then swaps atomically.

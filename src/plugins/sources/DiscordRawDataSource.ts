@@ -3,7 +3,7 @@
  * Handles detailed message retrieval, user data caching, and media content processing
  */
 
-import { Client, TextChannel, Message, GuildMember, User, MessageType, MessageReaction, Collection, GatewayIntentBits, ChannelType, GuildBasedChannel, Guild, ForumChannel, ThreadChannel, AnyThreadChannel } from 'discord.js';
+import { Client, NewsChannel, FetchMessagesOptions, TextChannel, Message, GuildMember, User, MessageType, MessageReaction, Collection, GatewayIntentBits, ChannelType, GuildBasedChannel, Guild, ForumChannel, ThreadChannel, AnyThreadChannel } from 'discord.js';
 import { ContentSource } from './ContentSource';
 import { ContentItem, DiscordRawData, DiscordRawDataSourceConfig, TimeBlock, DiscordAttachment, DiscordEmbed, DiscordSticker, MediaDownloadConfig } from '../../types';
 import { logger, createProgressBar } from '../../helpers/cliHelper';
@@ -215,7 +215,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
 
   private async processMessageBatch(
     messages: Collection<string, Message<true>>,
-    channel: TextChannel,
+    channel: TextChannel | NewsChannel,
     users?: Map<string, DiscordRawData['users'][string]>
   ): Promise<DiscordRawData['messages'] | Message<true>[]> {
     if (!users) {
@@ -463,7 +463,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
     return messages;
   }
 
-  private async fetchChannelMessages(channel: TextChannel, targetDate: Date): Promise<DiscordRawData> {
+  private async fetchChannelMessages(channel: TextChannel | NewsChannel, targetDate: Date): Promise<DiscordRawData> {
     logger.channel(`Processing channel: ${channel.name} (${channel.id}) for date ${targetDate.toISOString().split('T')[0]}`);
     const users = new Map<string, DiscordRawData['users'][string]>();
     let messages: DiscordRawData['messages'] = [];
@@ -511,7 +511,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
         logger.progress(`Fetching ${channel.name}: Phase 2 - Fetching backwards from ${earliestMessageId ? snowflakeToDate(earliestMessageId).toISOString() : 'start'}`);
 
         while (hasMoreBefore) {
-            const options: any = { limit: 100, before: earliestMessageId };
+            const options: FetchMessagesOptions = { limit: 100, before: earliestMessageId };
             const fetchedMessages = await retryOperation(() => channel.messages.fetch(options));
             totalScanned += fetchedMessages.size;
             batchCount++;
@@ -558,7 +558,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
         logger.progress(`Fetching ${channel.name}: Phase 3 - Fetching forwards from ${latestMessageId ? snowflakeToDate(latestMessageId).toISOString() : 'start'}`);
 
         while (hasMoreAfter) {
-            const options: any = { limit: 100, after: latestMessageId };
+            const options: FetchMessagesOptions = { limit: 100, after: latestMessageId };
             const fetchedMessages = await retryOperation(() => channel.messages.fetch(options));
             totalScanned += fetchedMessages.size;
             batchCount++;
@@ -713,7 +713,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
         // This part still uses the old `after` logic, as it's for fetching recent items, not historical.
         const cursorKey = `${this.name}-${textChannel.id}`;
         let lastFetchedMessageId = await this.storage.getCursor(cursorKey);
-        const options: any = { limit: 100 };
+        const options: FetchMessagesOptions = { limit: 100 };
         if (lastFetchedMessageId) options.after = lastFetchedMessageId;
 
         const fetchedMessages: Collection<string, Message<true>> = await retryOperation(() => textChannel.messages.fetch(options));
@@ -842,7 +842,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
           rawData = await this.fetchForumMessages(channel as ForumChannel, targetDate);
         } else if (channel.type === ChannelType.GuildAnnouncement) {
           // Announcement channels work like text channels
-          rawData = await this.fetchChannelMessages(channel as TextChannel, targetDate);
+          rawData = await this.fetchChannelMessages(channel, targetDate);
         } else {
           logger.warning(`Channel ${channelId} is type ${channel.type} (not text/forum/announcement).`);
           continue;
@@ -926,7 +926,7 @@ export class DiscordRawDataSource implements ContentSource, MediaDownloadCapable
    * @param channel - Text channel the message came from
    * @returns Promise with processed attachments, embeds, and stickers
    */
-  private async processMessageMedia(message: Message<true>, channel: TextChannel): Promise<{
+  private async processMessageMedia(message: Message<true>, channel: TextChannel | NewsChannel): Promise<{
     attachments: DiscordAttachment[];
     embeds: DiscordEmbed[];
     stickers: DiscordSticker[];
