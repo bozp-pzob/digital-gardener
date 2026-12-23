@@ -18,6 +18,7 @@ import { assertValidSlug } from "../core/slug.js";
 import { runStdioMcpServer } from "../mcp/server.js";
 import { publishStaticGarden } from "../publish/StaticPublisher.js";
 import { addAndHarvestSource, refreshActiveSources } from "../sources/harvest.js";
+import { importLegacy, readLegacyConfig } from "../sources/legacyImport.js";
 import { GardenStorage } from "../storage/GardenStorage.js";
 import { MarkdownProjector } from "../storage/MarkdownProjector.js";
 import { createLogger } from "./logger.js";
@@ -75,7 +76,7 @@ export function buildProgram(): Command {
   program
     .name("digital-gardener")
     .description("Local-first CLI that compiles URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes.")
-    .version("1.0.0")
+    .version("2.0.0")
     .option("--dir <path>", "Explicit garden workspace directory")
     .option("--verbose", "Enable verbose diagnostic logs to stderr", false);
 
@@ -112,6 +113,28 @@ export function buildProgram(): Command {
       logger.info(`  Config:   ${paths.configPath}`);
       logger.info(`  Database: ${paths.dbPath}`);
       logger.info(`  Notes:    ${paths.notesDir}`);
+    });
+
+  program
+    .command("import-legacy <config>")
+    .description("Import a trusted pipeline's SQLite items and summaries as private garden notes")
+    .option("--database <path>", "Override the pipeline SQLite path")
+    .action(async (config: string, opts: { database?: string }) => {
+      const paths = getGardenPaths(requireGardenRoot(program.opts().dir));
+      const input = readLegacyConfig(config, opts.database);
+      const storage = new GardenStorage(paths.dbPath);
+      const logger = createLogger();
+      await storage.open();
+      try {
+        const totals = await importLegacy(storage, input);
+        const projector = new MarkdownProjector({ storage, ...paths, logger });
+        const projection = await projector.reconcilePending();
+        if (projection.failed) throw new Error("Projection incomplete. Run doctor --reconcile.");
+        logger.success(`Private import: ${totals.newItems} new items, ${totals.newRevisions} new revisions, ${totals.unchanged} unchanged, ${totals.skipped} skipped.`);
+        logger.info("Private Markdown is visible on disk. Keep the workspace out of public Git repositories.");
+      } finally {
+        await storage.close();
+      }
     });
 
   program
@@ -217,7 +240,7 @@ export function buildProgram(): Command {
         process.stdout.write(
           [
             `Workspace: ${rootDir}`,
-            `Sources:   ${status.sources.active} active (url: ${status.sources.byType.url}, rss: ${status.sources.byType.rss}, github: ${status.sources.byType.github})`,
+            `Sources:   ${status.sources.active} active (url: ${status.sources.byType.url}, rss: ${status.sources.byType.rss}, github: ${status.sources.byType.github}, legacy: ${status.sources.byType.legacy})`,
             `Items:     ${status.items.total} items, ${status.items.revisions} revisions (${status.items.uncompiledRevisions} waiting to compile, ${status.items.quarantinedRevisions} quarantined)`,
             `Notes:     ${status.notes.active} active (${status.notes.clippings} clippings, ${status.notes.evergreen} evergreen)`,
             `Proposals: ${status.proposals.pending} pending`,

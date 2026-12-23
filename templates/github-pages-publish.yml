@@ -35,7 +35,7 @@ jobs:
 
       # Install CLI in an isolated step with ZERO secrets in env
       - name: Install digital-gardener CLI (no secrets)
-        run: npm install -g digital-gardener@1.0.0
+        run: npm install -g digital-gardener@2.0.0
 
       - name: Restore public SQLite cache
         uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0

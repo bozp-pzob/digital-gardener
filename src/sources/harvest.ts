@@ -120,6 +120,8 @@ export async function refreshActiveSources(options: {
   let totalNewRevisions = 0;
 
   for (const source of sources) {
+    // Local snapshots are refreshed only through an explicit import.
+    if (source.type === "legacy") continue;
     const parsed: ParsedTarget = {
       type: source.type,
       canonicalKey: source.canonicalKey,

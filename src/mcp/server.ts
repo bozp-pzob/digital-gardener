@@ -21,7 +21,7 @@ export async function createGardenMcpServer(options: {
 }): Promise<McpServer> {
   const server = new McpServer({
     name: "digital-gardener",
-    version: "1.0.0",
+    version: "2.0.0",
   });
 
   server.tool(

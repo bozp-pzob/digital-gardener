@@ -10,3 +10,9 @@ dist-garden/
 .env.*
 .DS_Store
 *.tgz
+
+!.env.example
+output/
+data/*
+!data/temp.txt
+*.sqlite-journal

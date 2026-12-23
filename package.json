@@ -1,8 +1,8 @@
 {
   "name": "digital-gardener",
-  "version": "1.0.0",
-  "description": "Local-first CLI that compiles URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes with zero-key FTS5 search and read-only MCP.",
-  "type": "module",
+  "version": "2.0.0",
+  "description": "Plugin-based collection and historical CLI runners with a local-first Markdown garden, SQLite search and read-only MCP.",
+  "type": "commonjs",
   "engines": {
     "node": ">=22.12.0"
   },
@@ -16,12 +16,26 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc && chmod +x dist/cli/main.js",
-    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.garden.json && tsc && node scripts/mark-garden-esm.cjs",
+    "validate": "npm run historical -- --help && echo '✅ Validation passed - application compiles and runs correctly'",
+    "start": "node dist/index.js",
+    "dev": "ts-node -r tsconfig-paths/register --transpile-only src/index.ts",
+    "historical": "ts-node -r tsconfig-paths/register --transpile-only src/historical.ts",
+    "enrich-json": "ts-node -r tsconfig-paths/register --transpile-only src/plugins/enrichers/SummaryEnricher.ts",
+    "download-media": "ts-node -r tsconfig-paths/register --transpile-only src/download-media.ts",
+    "generate-manifest": "ts-node -r tsconfig-paths/register --transpile-only src/download-media.ts --generate-manifest",
+    "upload-cdn": "ts-node -r tsconfig-paths/register --transpile-only src/helpers/cdnUploader.ts",
+    "channels": "ts-node -r tsconfig-paths/register --transpile-only scripts/channels.ts",
+    "weekly": "ts-node -r tsconfig-paths/register --transpile-only scripts/weekly.ts",
+    "discover-channels": "npm run channels -- discover",
+    "users": "ts-node -r tsconfig-paths/register --transpile-only scripts/users.ts",
+    "enrich-nicknames": "ts-node -r tsconfig-paths/register --transpile-only scripts/enrich-nicknames.ts",
+    "analyze-channels": "npm run channels -- analyze",
+    "setup": "npx tsx scripts/setup-server.ts",
+    "typecheck": "tsc -p tsconfig.garden.json --noEmit && tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "dev": "tsx src/cli/main.ts",
-    "start": "node dist/cli/main.js"
+    "garden": "tsx src/cli/main.ts"
   },
   "keywords": [
     "digital-gardener",
@@ -47,13 +61,18 @@
     "sqlite3": "^5.1.7",
     "undici": "^7.10.0",
     "yaml": "^2.7.1",
-    "zod": "^3.25.0"
+    "zod": "^3.25.0",
+    "discord.js": "^14.17.3",
+    "dotenv": "^17.2.3",
+    "node-fetch": "^3.3.2",
+    "ts-node": "^10.9.2"
   },
   "devDependencies": {
     "@types/jsdom": "^21.1.7",
     "@types/node": "^22.15.0",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
-    "vitest": "^3.1.4"
+    "vitest": "^3.1.4",
+    "tsconfig-paths": "^4.2.0"
   }
 }

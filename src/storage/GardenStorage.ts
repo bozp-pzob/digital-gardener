@@ -24,7 +24,7 @@ import type {
   Visibility,
 } from "../core/types.js";
 import { buildSafeFtsQuery, clampSearchLimit } from "./ftsQuery.js";
-import { ALL_MIGRATIONS } from "./migrations/001_initial.js";
+import { ALL_MIGRATIONS } from "./migrations/index.js";
 import { renderNoteMarkdown, sha256Text } from "./noteRenderer.js";
 
 export interface CommitHarvestResult {
@@ -118,6 +118,9 @@ export class GardenStorage {
 
   private async runMigrations(): Promise<void> {
     const db = this.requireWritable();
+    // Rebuilding sources with existing items requires disabling FK enforcement
+    // on this connection only. Validate the result before committing the swap.
+    await db.exec("PRAGMA foreign_keys = OFF;");
     await db.exec("BEGIN IMMEDIATE;");
     try {
       await db.exec(`
@@ -136,6 +139,9 @@ export class GardenStorage {
         if (applied.has(migration.version)) continue;
         const now = Math.floor(Date.now() / 1000);
         await db.exec(migration.sql);
+        if (await db.get("PRAGMA foreign_key_check")) {
+          throw new Error(`Foreign key violation in migration ${migration.version}`);
+        }
         await db.run(
           "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
           migration.version,
@@ -147,6 +153,8 @@ export class GardenStorage {
     } catch (err) {
       await db.exec("ROLLBACK;");
       throw err;
+    } finally {
+      await db.exec("PRAGMA foreign_keys = ON;");
     }
   }
 
@@ -1174,7 +1182,7 @@ export class GardenStorage {
     const sources = await db.all<Array<{ type: SourceType; archived_at: number | null }>>(
       "SELECT type, archived_at FROM sources"
     );
-    const byType: Record<SourceType, number> = { url: 0, rss: 0, github: 0 };
+    const byType: Record<SourceType, number> = { url: 0, rss: 0, github: 0, legacy: 0 };
     let activeSources = 0;
     for (const s of sources) {
       if (s.archived_at === null) {

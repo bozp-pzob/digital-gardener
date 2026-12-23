@@ -245,5 +245,3 @@ CREATE TRIGGER trg_notes_au_restore AFTER UPDATE ON notes WHEN OLD.deleted_at IS
 END;
 `,
 };
-
-export const ALL_MIGRATIONS: Migration[] = [MIGRATION_001_INITIAL];

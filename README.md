@@ -1,37 +1,72 @@
 # Digital Gardener
 
-**Compile URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes (`./garden/`) — searchable locally with zero API keys, readable by Claude Code / Cursor / Codex via read-only MCP, and publishable to GitHub Pages + [`digitalgardener.io`](https://digitalgardener.io).**
+Digital Gardener 2.0 provides two command-line workflows. The collection runners use existing plugin configurations and SQLite databases. The garden CLI turns collected material, web pages, RSS feeds and GitHub repositories into searchable Markdown notes.
 
-Instead of dumping throwaway daily summaries or messy vector chunks, Digital Gardener maintains a **local SQLite ledger** with synchronized FTS5 search and projects clean, Obsidian- and Quartz-compatible Markdown files where every synthesized claim is grounded in a verified quote span from a stored source revision.
+## Existing installations
 
----
+Use Node.js 22.12 or newer. Keep your existing `.env`, `config/*.json`, plugins and databases in place. Back up local changes before upgrading. From the repository root, install dependencies and check the configuration before collecting anything.
+
+```bash
+npm ci
+npm run build
+npm start -- --source=elizaos.json --check-config
+npm start -- --source=hyperfy-discord.json --check-config
+```
+
+The check loads plugin code and initializes constructors. Use trusted plugins and supply the environment variables their constructors need. It skips collection, storage initialization and generation. See `.env.example` for variable names.
+
+| Command | Purpose |
+| --- | --- |
+| `npm start -- --source=sources.json` | Run the compiled pipeline. The default config is `sources.json`. |
+| `npm run dev -- --source=elizaos.json` | Run the pipeline from TypeScript. |
+| `npm run historical -- --source=hyperfy-discord.json --date=2026-01-25 --onlyFetch` | Backfill one day without generating summaries. |
+| `npm run historical -- --help` | Show date ranges, media and output options. |
+| `npm run garden -- --help` | Show garden commands without loading pipeline plugins or the repository's `.env`. |
+
+The collection runners retain `settings.runOnce`, source and generator intervals in milliseconds, and `process.env.NAME` parameters. Place custom plugins in the corresponding directory under `src/plugins/` and rebuild before running compiled code. Collection and generation may contact external services and use paid providers. No frontend or API server is required.
+
+## Import an existing collection into a private garden
+
+This step is optional. Use a separate local workspace outside any public Git checkout. Run these commands from the repository root.
+
+```bash
+npm run garden -- --dir "$HOME/my-garden" init
+npm run garden -- --dir "$HOME/my-garden" import-legacy config/elizaos.json
+npm run garden -- --dir "$HOME/my-garden" search "discord"
+```
+
+The importer reads the configured SQLite file in read-only mode. Relative paths in `config/*.json` resolve from the project's root. Pass `--database /path/to/copy.sqlite` to override the path or select one of several stores. The importer records source names and plugin types, skips secrets and plugin execution, and imports items and summaries as private clippings. Operational data such as cursors and channel registries stays in the original database.
+
+Repeat the command after collection to pick up changes. Imports identify records by database path, table and row ID. Use the same path on each run. Deleted rows remain in the garden's history. Garden `update` skips fetching these local snapshots. The original runner remains responsible for scheduling and ingestion.
+
+**Private notes are excluded from static publishing.** Local Markdown files, search and MCP can still expose their contents. Keep the workspace private. Configuring a hosted model for garden updates can send imported content to that provider.
 
 ## 60-Second Quickstart (Zero API Keys Required)
 
-Requires **Node.js ≥ 22.12.0**.
+Run these commands from the repository after installing dependencies.
 
 ```bash
 # 1. Initialize a workspace (creates garden.config.json, .digital-gardener/garden.sqlite, ./garden/)
-npx digital-gardener init
+npm run garden -- init
 
 # 2. Add a web article, RSS/Atom feed, or public GitHub repo
 #    Immediately writes Obsidian-compatible clippings into ./garden/ and indexes into SQLite FTS5
-npx digital-gardener add https://www.sqlite.org/fts5.html
-npx digital-gardener add https://simonwillison.net/atom/everything/
-npx digital-gardener add github:bozp-pzob/digital-gardener
+npm run garden -- add https://www.sqlite.org/fts5.html
+npm run garden -- add https://simonwillison.net/atom/everything/
+npm run garden -- add github:bozp-pzob/digital-gardener
 
 # 3. Search locally offline (zero LLM required)
-npx digital-gardener search "external content triggers"
+npm run garden -- search "external content triggers"
 
 # 4. Export a clean static site (index.html + reader.js + notes/*.md + garden.json)
-npx digital-gardener publish --out ./dist-garden
+npm run garden -- publish --out ./dist-garden
 ```
 
 ---
 
 ## Merging Sources Into Living Evergreen Notes (Optional LLM)
 
-`update` always re-fetches active sources and refreshes clippings first. It **never** silently spends an ambient `OPENAI_API_KEY`. To compile clippings into merged, citation-grounded evergreen notes, configure an explicit provider in `~/.config/digital-gardener/config.json`:
+`update` re-fetches active web, feed and GitHub sources and refreshes clippings first. It **never** silently spends an ambient `OPENAI_API_KEY`. To compile clippings into merged, citation-grounded evergreen notes, configure an explicit provider in `~/.config/digital-gardener/config.json`:
 
 ```json
 {
@@ -46,8 +81,8 @@ npx digital-gardener publish --out ./dist-garden
 Or pass an explicit hosted provider (`openai` or `openrouter`):
 
 ```bash
-npx digital-gardener update --dry-run
-npx digital-gardener update --provider openai --model gpt-4o-mini --max-requests 15
+npm run garden -- update --dry-run
+npm run garden -- update --provider openai --model gpt-4o-mini --max-requests 15
 ```
 
 - Every new claim requires at least one verbatim `quoteExcerpt` verified against the stored source text (`span_start..span_end`). *(This provides verifiable source grounding — proving each quote exists in the source — rather than an absolute guarantee against misinterpretation.)*
@@ -65,7 +100,7 @@ Add Digital Gardener as a local **read-only** MCP server (`search`, `read_note`,
   "mcpServers": {
     "digital-gardener": {
       "command": "npx",
-      "args": ["-y", "digital-gardener@1.0.0", "mcp", "--dir", "/absolute/path/to/your/garden"]
+      "args": ["-y", "digital-gardener@2.0.0", "mcp", "--dir", "/absolute/path/to/your/garden"]
     }
   }
 }
@@ -113,7 +148,7 @@ npm run build
 npm test
 ```
 
-*(The legacy pre-v1 `ai-news` codebase is preserved on the `archive/ai-news` git tag.)*
+The original collection application is archived at `archive/ai-news`.
 
 ## License
 

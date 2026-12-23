@@ -1,10 +1,10 @@
 # CLAUDE.md
 
-Guidance for coding agents working in `digital-gardener` (v1.0).
+Guidance for coding agents working in `digital-gardener` (v2.0).
 
 ## Project Overview
 
-Digital Gardener is a local-first TypeScript CLI (Node.js ≥ 22.12, `NodeNext` ESM) that compiles URLs, RSS/Atom feeds, and public GitHub repos into living, citation-grounded Markdown notes (`./garden/`), backed by an append-only SQLite ledger with synchronized FTS5 search, a read-only stdio MCP server, and a static GitHub Pages publisher compatible with `digitalgardener.io/explore`.
+Digital Gardener is a local-first TypeScript CLI (Node.js ≥ 22.12, ESM garden CLI and CommonJS collection runners) that compiles URLs, RSS/Atom feeds, and public GitHub repos into living, citation-grounded Markdown notes (`./garden/`), backed by an append-only SQLite ledger with synchronized FTS5 search, a read-only stdio MCP server, and a static GitHub Pages publisher compatible with `digitalgardener.io/explore`.
 
 ## Commands
 
@@ -14,7 +14,9 @@ npm run build       # Strict tsc -> dist/
 npm test            # Vitest suite (security, storage/projector, sources, compiler, MCP/publish)
 ```
 
-## Architecture Invariants (Do Not Break)
+The trusted collection runners in `src/index.ts` and `src/historical.ts` use the original plugin system and dotenv. The garden CLI must keep its separate security boundary. Its legacy importer reads SQLite and declarative source metadata only.
+
+## Garden CLI Architecture Invariants (Do Not Break)
 
 1. **Strict `stderr`-only diagnostics:** Never write logs to `process.stdout` (reserved for `--json` output and MCP stdio JSON-RPC).
 2. **Authoritative SQLite ledger (`src/storage/GardenStorage.ts`):**
