@@ -26,67 +26,86 @@ jobs:
   trigger-collection:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    
+
     steps:
-    - name: Send webhook request
-      env:
-        WEBHOOK_URL: ${{ secrets.COLLECT_WEBHOOK_URL }}
-        WEBHOOK_SECRET: ${{ secrets.COLLECT_WEBHOOK_SECRET }}
-      run: |
-        set -euo pipefail
-        
-        # Prepare payload
-        CONFIG="${{ github.event.inputs.config || 'all' }}"
-        DATE="${{ github.event.inputs.date || '' }}"
-        
-        # Create JSON payload (compact format)
-        PAYLOAD=$(jq -nc \
-          --arg config "$CONFIG" \
-          --arg date "$DATE" \
-          '{config: $config, date: $date}')
-        
-        # Generate HMAC signature (GitHub uses sha256= format)
-        SIGNATURE="sha256=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -binary | xxd -p -c 256)"
-        
-        # Mask sensitive data
-        echo "::add-mask::$WEBHOOK_SECRET"
-        echo "::add-mask::$SIGNATURE"
-        
-        # Send webhook request
-        echo "Triggering collection for config: $CONFIG, date: ${DATE:-yesterday}"
-        
-        RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$WEBHOOK_URL" \
-          -H "Content-Type: application/json" \
-          -H "X-Hub-Signature-256: $SIGNATURE" \
-          --data "$PAYLOAD")
-        
-        # Parse response
-        HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-        BODY=$(echo "$RESPONSE" | head -n -1)
-        
-        echo "HTTP Status: $HTTP_CODE"
-        echo "Response: $BODY"
-        
-        # Check for success
-        case $HTTP_CODE in
-          202)
-            echo "✅ Collection started successfully"
-            ;;
-          409)
-            echo "⚠️  Collection blocked - another run in progress"
+      - name: Send webhook request
+        env:
+          WEBHOOK_URL: ${{ secrets.COLLECT_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.COLLECT_WEBHOOK_SECRET }}
+          INPUT_CONFIG: ${{ inputs.config }}
+          INPUT_DATE: ${{ inputs.date }}
+        run: |
+          set -euo pipefail
+
+          CONFIG="${INPUT_CONFIG:-all}"
+          DATE="${INPUT_DATE:-}"
+
+          case "$CONFIG" in
+            all|elizaos.json|hyperfy-discord.json) ;;
+            *)
+              echo "Error: Invalid config '$CONFIG'" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ -n "$DATE" ] && [[ ! "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "Error: Invalid date '$DATE' (expected YYYY-MM-DD)" >&2
             exit 1
-            ;;
-          400)
-            echo "❌ Bad request: $BODY"
+          fi
+
+          if [ -z "$WEBHOOK_URL" ] || [ -z "$WEBHOOK_SECRET" ]; then
+            echo "Error: COLLECT_WEBHOOK_URL and COLLECT_WEBHOOK_SECRET must be set" >&2
             exit 1
-            ;;
-          401)
-            echo "❌ Authentication failed - check COLLECT_WEBHOOK_SECRET"
-            exit 1
-            ;;
-          *)
-            echo "❌ Unexpected response: $HTTP_CODE"
-            echo "$BODY"
-            exit 1
-            ;;
-        esac
+          fi
+
+          # Create JSON payload (compact format)
+          PAYLOAD=$(jq -nc \
+            --arg config "$CONFIG" \
+            --arg date "$DATE" \
+            '{config: $config, date: $date}')
+
+          # Generate HMAC-SHA256 signature without passing secret via CLI args
+          SIGNATURE=$(printf '%s' "$PAYLOAD" | python3 -c '
+          import hashlib, hmac, os, sys
+          secret = os.environ["WEBHOOK_SECRET"].encode("utf-8")
+          body = sys.stdin.buffer.read()
+          print("sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest())
+          ')
+
+          echo "::add-mask::$SIGNATURE"
+
+          echo "Triggering collection for config: $CONFIG, date: ${DATE:-yesterday}"
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Hub-Signature-256: $SIGNATURE" \
+            --data "$PAYLOAD")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | head -n -1)
+
+          echo "HTTP Status: $HTTP_CODE"
+          echo "Response: $BODY"
+
+          case "$HTTP_CODE" in
+            202)
+              echo "✅ Collection started successfully"
+              ;;
+            409)
+              echo "⚠️  Collection blocked - another run in progress"
+              exit 1
+              ;;
+            400)
+              echo "❌ Bad request: $BODY"
+              exit 1
+              ;;
+            401)
+              echo "❌ Authentication failed - check COLLECT_WEBHOOK_SECRET"
+              exit 1
+              ;;
+            *)
+              echo "❌ Unexpected response: $HTTP_CODE"
+              echo "$BODY"
+              exit 1
+              ;;
+          esac

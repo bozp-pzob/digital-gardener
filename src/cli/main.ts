@@ -76,7 +76,7 @@ export function buildProgram(): Command {
   program
     .name("digital-gardener")
     .description("Local-first CLI that compiles URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes.")
-    .version("2.0.0")
+    .version("2.0.1")
     .option("--dir <path>", "Explicit garden workspace directory")
     .option("--verbose", "Enable verbose diagnostic logs to stderr", false);
 

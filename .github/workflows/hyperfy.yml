@@ -19,6 +19,14 @@ on:
         type: boolean
         default: false
 
+# Prevent race conditions when deploying to gh-pages
+concurrency:
+  group: gh-pages-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   sqlite-job:
     timeout-minutes: 90
@@ -27,29 +35,28 @@ jobs:
       contents: write # Needed for checkout and gh-pages push
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
 
       # Fetch existing DB from gh-pages branch if it exists
       - name: Check and fetch database (hyperfy-discord.sqlite.enc)
         run: |
+          set -euo pipefail
           mkdir -p data
-          
+
           # Check if gh-pages branch exists on remote
           echo "Checking if gh-pages branch exists on remote..."
           if git ls-remote --heads origin gh-pages | grep -q gh-pages; then
             echo "✅ gh-pages branch exists, attempting to fetch database"
-            
-            # Fetch gh-pages branch with proper error handling
+
             if git fetch origin gh-pages:gh-pages --depth=1; then
               echo "✅ Successfully fetched gh-pages branch"
-              
-              # Check if encrypted database exists in the branch
-              if git ls-tree -r --name-only gh-pages | grep -q "data/hyperfy-discord.sqlite.enc"; then
+
+              if git ls-tree -r --name-only gh-pages | grep -q "^data/hyperfy-discord\.sqlite\.enc$"; then
                 echo "📦 Found encrypted database, attempting to restore..."
-                
-                # Extract database file with validation
+
                 if git show gh-pages:data/hyperfy-discord.sqlite.enc > data/hyperfy-discord.sqlite.enc; then
-                  # Verify the file was created and has content
                   if [ -f "data/hyperfy-discord.sqlite.enc" ] && [ -s "data/hyperfy-discord.sqlite.enc" ]; then
                     echo "✅ Successfully restored encrypted database ($(wc -c < data/hyperfy-discord.sqlite.enc) bytes)"
                   else
@@ -71,111 +78,125 @@ jobs:
           else
             echo "ℹ️  gh-pages branch does not exist yet - will be created on first deployment"
           fi
-      
+
       - name: Set up Node.js
-        uses: actions/setup-node@v4 # Updated version
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: '22'
-          
-      - name: Process secrets securely
-        run: |
-          echo '${{ secrets.ENV_SECRETS }}' > env_secrets.json # Using ENV_SECRETS, adjust if needed
-          chmod 600 env_secrets.json
-          
-          # Mask values
-          jq -r 'to_entries[] | .value' env_secrets.json | while read -r value; do
-            if [ -n "$value" ]; then
-              echo "::add-mask::$value"
-            fi
-          done
-          
-          # Set environment variables
-          jq -r 'to_entries[] | "\(.key)=\(.value)"' env_secrets.json > env_vars.txt
-          while IFS= read -r line; do
-            if [ -n "$line" ]; then
-              echo "$line" >> $GITHUB_ENV
-            fi
-          done < env_vars.txt
-          
-          # Clean up
-          rm env_secrets.json env_vars.txt
-      
+          cache: 'npm'
+
       - name: Install dependencies
-        run: npm install
-      
+        run: npm ci
+
+      - name: Process secrets securely
+        env:
+          ENV_SECRETS: ${{ secrets.ENV_SECRETS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ENV_SECRETS}" ]; then
+            echo "Error: ENV_SECRETS secret is empty." >&2
+            exit 1
+          fi
+
+          # Parse secrets entirely in memory and mask values before exporting to GITHUB_ENV
+          while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+            if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "Error: Skipping invalid environment key in ENV_SECRETS" >&2
+              exit 1
+            fi
+            if [ -n "$value" ]; then
+              printf '::add-mask::%s\n' "$value"
+            fi
+            delimiter="DG_ENV_$(openssl rand -hex 12)"
+            {
+              printf '%s<<%s\n' "$key" "$delimiter"
+              printf '%s\n' "$value"
+              printf '%s\n' "$delimiter"
+            } >> "$GITHUB_ENV"
+          done < <(printf '%s' "$ENV_SECRETS" | jq -j 'to_entries[] | "\(.key)\u0000\(.value | tostring)\u0000"')
+
       - name: Decrypt database (if exists)
         env:
           SQLITE_ENCRYPTION_KEY: ${{ secrets.SQLITE_ENCRYPTION_KEY }}
         run: |
-          # Mask the encryption key to prevent accidental logging
-          echo "::add-mask::$SQLITE_ENCRYPTION_KEY"
+          set -euo pipefail
           if [ -f "data/hyperfy-discord.sqlite.enc" ]; then
             if [ -z "$SQLITE_ENCRYPTION_KEY" ]; then
               echo "Error: SQLITE_ENCRYPTION_KEY secret is not set."
               exit 1
             fi
             echo "Decrypting data/hyperfy-discord.sqlite.enc..."
-            openssl enc -d -aes-256-cbc -pbkdf2 -in data/hyperfy-discord.sqlite.enc -out data/hyperfy-discord.sqlite -k "$SQLITE_ENCRYPTION_KEY"
-            if [ $? -ne 0 ]; then
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -in data/hyperfy-discord.sqlite.enc -out data/hyperfy-discord.sqlite -pass env:SQLITE_ENCRYPTION_KEY; then
               echo "Error: Decryption failed. Check the encryption key or file integrity."
-              rm data/hyperfy-discord.sqlite
+              rm -f data/hyperfy-discord.sqlite
               exit 1
             fi
             echo "Decryption successful."
 
-            # Check database integrity
             echo "Checking database integrity..."
             if command -v sqlite3 &> /dev/null; then
-              sqlite3 data/hyperfy-discord.sqlite "PRAGMA integrity_check;"
-              if [ $? -ne 0 ]; then
+              if ! sqlite3 data/hyperfy-discord.sqlite "PRAGMA integrity_check;"; then
                 echo "Error: Database integrity check failed! The decrypted file might be corrupted."
-                rm data/hyperfy-discord.sqlite
-                exit 1 # Exit if integrity check fails
-              else
-                 echo "Database integrity check passed."
+                rm -f data/hyperfy-discord.sqlite
+                exit 1
               fi
+              echo "Database integrity check passed."
             else
               echo "Warning: sqlite3 command not found. Skipping integrity check."
             fi
-            rm data/hyperfy-discord.sqlite.enc
+            rm -f data/hyperfy-discord.sqlite.enc
           else
             echo "No encrypted database found to decrypt."
           fi
-      
+
       - name: Get yesterday's date
         id: date
-        run: echo "YESTERDAY=$(date -d "yesterday" +'%Y-%m-%d')" >> $GITHUB_OUTPUT
-        
+        run: echo "YESTERDAY=$(date -u -d 'yesterday' +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+
       - name: Run historical generation
+        env:
+          RUN_ONCE: 'true'
+          NODE_ENV: production
+          FORCE_OVERWRITE: ${{ inputs.force_overwrite && 'true' || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          AFTER_DATE: ${{ inputs.after_date }}
+          BEFORE_DATE: ${{ inputs.before_date }}
+          YESTERDAY: ${{ steps.date.outputs.YESTERDAY }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ -n "${{ inputs.after_date }}" ] && [ -n "${{ inputs.before_date }}" ]; then
-              npm run historical -- --source=hyperfy-discord.json --after=${{ inputs.after_date }} --before=${{ inputs.before_date }} --output=./output/hyperfy
-            elif [ -n "${{ inputs.after_date }}" ]; then
-              npm run historical -- --source=hyperfy-discord.json --after=${{ inputs.after_date }} --output=./output/hyperfy
-            elif [ -n "${{ inputs.before_date }}" ]; then
-              npm run historical -- --source=hyperfy-discord.json --before=${{ inputs.before_date }} --output=./output/hyperfy
-            else
-              # Default to yesterday if no date inputs provided for manual run
-              npm run historical -- --source=hyperfy-discord.json --date=${{ steps.date.outputs.YESTERDAY }} --output=./output/hyperfy
+          set -euo pipefail
+          validate_date() {
+            if [ -n "$1" ] && [[ ! "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "Error: Invalid date format '$1' (expected YYYY-MM-DD)" >&2
+              exit 1
+            fi
+          }
+
+          validate_date "$AFTER_DATE"
+          validate_date "$BEFORE_DATE"
+          validate_date "$YESTERDAY"
+
+          ARGS=(--source=hyperfy-discord.json --output=./output/hyperfy)
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ -n "$AFTER_DATE" ] && ARGS+=(--after="$AFTER_DATE")
+            [ -n "$BEFORE_DATE" ] && ARGS+=(--before="$BEFORE_DATE")
+            if [ -z "$AFTER_DATE" ] && [ -z "$BEFORE_DATE" ]; then
+              ARGS+=(--date="$YESTERDAY")
             fi
           else
-            # Scheduled run uses yesterday's date
-            npm run historical -- --source=hyperfy-discord.json --date=${{ steps.date.outputs.YESTERDAY }} --output=./output/hyperfy
+            ARGS+=(--date="$YESTERDAY")
           fi
-        env:
-          RUN_ONCE: true
-          NODE_ENV: production
-          FORCE_OVERWRITE: ${{ inputs.force_overwrite || 'false' }}
+
+          npm run historical -- "${ARGS[@]}"
 
       - name: Generate media manifests
+        env:
+          YESTERDAY: ${{ steps.date.outputs.YESTERDAY }}
         run: |
-          YESTERDAY=${{ steps.date.outputs.YESTERDAY }}
-
+          set -euo pipefail
           echo "Generating daily media manifest for $YESTERDAY..."
           npm run generate-manifest -- \
             --db data/hyperfy-discord.sqlite \
-            --date $YESTERDAY \
+            --date "$YESTERDAY" \
             --source hyperfy \
             --manifest-output ./output/hyperfy/media-manifest.json
           echo "✅ Daily manifest generated"
@@ -192,56 +213,47 @@ jobs:
         env:
           SQLITE_ENCRYPTION_KEY: ${{ secrets.SQLITE_ENCRYPTION_KEY }}
         run: |
-          # Mask the encryption key to prevent accidental logging
-          echo "::add-mask::$SQLITE_ENCRYPTION_KEY"
+          set -euo pipefail
           if [ -f "data/hyperfy-discord.sqlite" ]; then
             if [ -z "$SQLITE_ENCRYPTION_KEY" ]; then
               echo "Error: SQLITE_ENCRYPTION_KEY secret is not set."
               exit 1
             fi
             echo "Encrypting data/hyperfy-discord.sqlite..."
-            openssl enc -aes-256-cbc -salt -pbkdf2 -in data/hyperfy-discord.sqlite -out data/hyperfy-discord.sqlite.enc -k "$SQLITE_ENCRYPTION_KEY"
-            if [ $? -ne 0 ]; then
+            if ! openssl enc -aes-256-cbc -salt -pbkdf2 -in data/hyperfy-discord.sqlite -out data/hyperfy-discord.sqlite.enc -pass env:SQLITE_ENCRYPTION_KEY; then
               echo "Error: Encryption failed."
               exit 1
             fi
             echo "Encryption successful."
-            rm data/hyperfy-discord.sqlite # Remove original
+            rm -f data/hyperfy-discord.sqlite
           else
             echo "No hyperfy-discord.sqlite found to encrypt."
           fi
 
       - name: Prepare files for deployment
+        env:
+          YESTERDAY: ${{ steps.date.outputs.YESTERDAY }}
         run: |
-          YESTERDAY=${{ steps.date.outputs.YESTERDAY }}
+          set -euo pipefail
 
-          # Create target directories
-          mkdir -p ./public/data
-          mkdir -p ./public/hyperfy
-          touch ./public/.nojekyll  # Prevents Jekyll processing and silences gh-pages action warning
+          mkdir -p ./public/data ./public/hyperfy
+          touch ./public/.nojekyll
 
-          # Copy encrypted SQLite database
           if [ -f "data/hyperfy-discord.sqlite.enc" ]; then
             echo "Copying encrypted hyperfy-discord.sqlite.enc to ./public/data/"
             cp data/hyperfy-discord.sqlite.enc ./public/data/
           else
-             echo "No encrypted hyperfy-discord.sqlite.enc found to copy."
+            echo "No encrypted hyperfy-discord.sqlite.enc found to copy."
           fi
 
-          # Copy summary files with proper error handling
           echo "Copying summaries to ./public/hyperfy/"
-          if [ -d "output/hyperfy/summaries" ] && [ "$(ls -A output/hyperfy/summaries 2>/dev/null)" ]; then
-            if cp -r output/hyperfy/summaries/* ./public/hyperfy/; then
-              echo "✅ Successfully copied Hyperfy summary files"
-            else
-              echo "❌ Error: Failed to copy Hyperfy summary files"
-              exit 1
-            fi
+          if [ -d "output/hyperfy/summaries" ] && [ -n "$(ls -A output/hyperfy/summaries 2>/dev/null)" ]; then
+            cp -r output/hyperfy/summaries/* ./public/hyperfy/
+            echo "✅ Successfully copied Hyperfy summary files"
           else
             echo "ℹ️  No Hyperfy summary files found to copy"
           fi
 
-          # Copy media manifest
           if [ -f "output/hyperfy/media-manifest.json" ]; then
             echo "Copying media manifest to ./public/hyperfy/"
             cp output/hyperfy/media-manifest.json ./public/hyperfy/
@@ -250,7 +262,6 @@ jobs:
             echo "ℹ️  No media manifest found to copy"
           fi
 
-          # Create daily.json
           JSON_FILE="output/hyperfy/summaries/json/${YESTERDAY}.json"
           if [ -f "$JSON_FILE" ]; then
             echo "Copying $JSON_FILE to ./public/hyperfy/daily.json"
@@ -259,7 +270,6 @@ jobs:
             echo "Warning: Yesterday's JSON summary ($JSON_FILE) not found. Cannot create daily.json."
           fi
 
-          # Create daily.md
           MD_FILE="output/hyperfy/summaries/md/${YESTERDAY}.md"
           if [ -f "$MD_FILE" ]; then
             echo "Copying $MD_FILE to ./public/hyperfy/daily.md"
@@ -269,14 +279,14 @@ jobs:
           fi
 
       - name: Validate JSON files
-        run: find ./public/hyperfy -name "*.json" -type f -exec jq empty {} \; || { echo "Invalid JSON detected"; exit 1; } # Updated path
+        run: find ./public/hyperfy -name "*.json" -type f -exec jq empty {} + || { echo "Invalid JSON detected"; exit 1; }
 
       - name: Get current timestamp for commit message
         id: commit_time
-        run: echo "COMMIT_DATETIME=$(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_ENV
+        run: echo "COMMIT_DATETIME=$(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> "$GITHUB_ENV"
 
       - name: Deploy to gh-pages
-        uses: peaceiris/actions-gh-pages@v4
+        uses: peaceiris/actions-gh-pages@4f9cc6602d3f66b9c108549d475ec49e8ef4d45e # v4.0.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./public
@@ -284,4 +294,3 @@ jobs:
           user_name: 'github-actions[bot]'
           user_email: 'github-actions[bot]@users.noreply.github.com'
           commit_message: "Update Hyperfy data ${{ env.COMMIT_DATETIME }}"
-

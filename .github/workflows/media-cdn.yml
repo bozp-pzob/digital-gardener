@@ -40,10 +40,15 @@ concurrency:
   group: gh-pages-deploy
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   media-cdn:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write # Needed to deploy updated JSONs to gh-pages
     # Only run if triggered manually OR if the triggering workflow succeeded
     if: >
       github.event_name == 'workflow_dispatch' ||
@@ -51,34 +56,41 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 1
 
       - name: Fetch gh-pages branch
         run: |
+          set -euo pipefail
           git fetch origin gh-pages:gh-pages --depth=1
           echo "Fetched gh-pages branch"
 
-      - name: Determine date
+      - name: Determine source and date
         id: date
+        env:
+          INPUT_CONFIG_NAME: ${{ inputs.config_name }}
+          INPUT_DATE: ${{ inputs.date }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
+          set -euo pipefail
+          SOURCE="${INPUT_CONFIG_NAME:-elizaos}"
+          if [[ ! "$SOURCE" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "Error: Invalid config_name '$SOURCE'" >&2
+            exit 1
+          fi
 
-          if [ "${{ inputs.date }}" = "yesterday" ] || [ -z "${{ inputs.date }}" ]; then
-            # When auto-triggered, find the most recent JSON file from the triggering workflow
-            if [ "${{ github.event_name }}" = "workflow_run" ]; then
+          if [ "$INPUT_DATE" = "yesterday" ] || [ -z "$INPUT_DATE" ]; then
+            if [ "$EVENT_NAME" = "workflow_run" ]; then
               echo "🤖 Auto-triggered: extracting date from most recent deployed file"
 
-              # Get the most recent JSON file from gh-pages (excluding daily.json)
               LATEST_FILE=$(git ls-tree -r --name-only origin/gh-pages | \
                 grep "^${SOURCE}/json/[0-9]" | \
                 grep -v "daily.json" | \
                 sort -r | \
-                head -1)
+                head -1 || true)
 
               if [ -n "$LATEST_FILE" ]; then
-                # Extract date from filename (e.g., elizaos/json/2026-01-12.json -> 2026-01-12)
                 DATE=$(basename "$LATEST_FILE" .json)
                 echo "✅ Found most recent file: $LATEST_FILE (date: $DATE)"
               else
@@ -86,19 +98,23 @@ jobs:
                 DATE=$(date -u -d "yesterday" +%Y-%m-%d)
               fi
             else
-              # Manual trigger: use yesterday
               DATE=$(date -u -d "yesterday" +%Y-%m-%d)
               echo "👤 Manual trigger: using yesterday"
             fi
           else
-            DATE="${{ inputs.date }}"
+            if [[ ! "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "Error: Invalid date '$INPUT_DATE' (expected YYYY-MM-DD or yesterday)" >&2
+              exit 1
+            fi
+            DATE="$INPUT_DATE"
           fi
 
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
           echo "date=$DATE" >> "$GITHUB_OUTPUT"
-          echo "Processing date: $DATE"
+          echo "Processing source: $SOURCE, date: $DATE"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -107,28 +123,39 @@ jobs:
         run: npm ci
 
       - name: Process secrets
+        env:
+          ENV_SECRETS: ${{ secrets.ENV_SECRETS }}
         run: |
-          echo '${{ secrets.ENV_SECRETS }}' > env_secrets.json
-          chmod 600 env_secrets.json
+          set -euo pipefail
+          if [ -z "${ENV_SECRETS}" ]; then
+            echo "Error: ENV_SECRETS secret is empty." >&2
+            exit 1
+          fi
 
-          # Mask values (except public URLs)
-          jq -r 'to_entries[] | select(.key != "BUNNY_CDN_URL" and .key != "SITE_URL") | .value' env_secrets.json | while read -r value; do
-            if [ -n "$value" ]; then
-              echo "::add-mask::$value"
+          # Parse secrets entirely in memory and mask values (except public URLs)
+          while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+            if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "Error: Invalid environment key in ENV_SECRETS" >&2
+              exit 1
             fi
-          done
-
-          # Set environment variables
-          jq -r 'to_entries[] | "\(.key)=\(.value)"' env_secrets.json >> $GITHUB_ENV
-
-          rm -f env_secrets.json
+            if [ -n "$value" ] && [ "$key" != "BUNNY_CDN_URL" ] && [ "$key" != "SITE_URL" ]; then
+              printf '::add-mask::%s\n' "$value"
+            fi
+            delimiter="DG_ENV_$(openssl rand -hex 12)"
+            {
+              printf '%s<<%s\n' "$key" "$delimiter"
+              printf '%s\n' "$value"
+              printf '%s\n' "$delimiter"
+            } >> "$GITHUB_ENV"
+          done < <(printf '%s' "$ENV_SECRETS" | jq -j 'to_entries[] | "\(.key)\u0000\(.value | tostring)\u0000"')
 
       - name: Check and fetch database
         run: |
+          set -euo pipefail
           mkdir -p data
 
           if git ls-remote --heads origin gh-pages | grep -q gh-pages; then
-            if git ls-tree -r --name-only origin/gh-pages | grep -q "data/elizaos.sqlite.enc"; then
+            if git ls-tree -r --name-only origin/gh-pages | grep -q "^data/elizaos\.sqlite\.enc$"; then
               echo "Fetching encrypted database from gh-pages..."
               git show origin/gh-pages:data/elizaos.sqlite.enc > data/elizaos.sqlite.enc
               echo "Database fetched successfully"
@@ -146,6 +173,7 @@ jobs:
         env:
           SQLITE_ENCRYPTION_KEY: ${{ secrets.SQLITE_ENCRYPTION_KEY }}
         run: |
+          set -euo pipefail
           if [ -z "$SQLITE_ENCRYPTION_KEY" ]; then
             echo "⚠️ SQLITE_ENCRYPTION_KEY not set, skipping decryption"
             exit 0
@@ -154,44 +182,46 @@ jobs:
           openssl enc -d -aes-256-cbc -pbkdf2 \
             -in data/elizaos.sqlite.enc \
             -out data/elizaos.sqlite \
-            -k "$SQLITE_ENCRYPTION_KEY"
+            -pass env:SQLITE_ENCRYPTION_KEY
 
           echo "Database decrypted successfully"
-          rm data/elizaos.sqlite.enc
+          rm -f data/elizaos.sqlite.enc
 
       - name: Extract JSON from gh-pages
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
-          mkdir -p ./output/${SOURCE}/json
+          set -euo pipefail
+          mkdir -p "./output/${SOURCE}/json"
 
           JSON_PATH="${SOURCE}/json/${DATE}.json"
-          if git ls-tree -r --name-only origin/gh-pages | grep -q "^${JSON_PATH}$"; then
+          if git ls-tree -r --name-only origin/gh-pages | grep -Fxq "$JSON_PATH"; then
             git show "origin/gh-pages:${JSON_PATH}" > "./output/${JSON_PATH}"
             echo "✅ Extracted ${JSON_PATH}"
           else
             echo "❌ JSON file not found: ${JSON_PATH}"
             echo "Available files:"
-            git ls-tree -r --name-only origin/gh-pages | grep "${SOURCE}/json" | head -10
+            git ls-tree -r --name-only origin/gh-pages | grep "${SOURCE}/json" | head -10 || true
             exit 1
           fi
 
       - name: Download Discord media
         if: hashFiles('data/elizaos.sqlite') != ''
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
+          set -euo pipefail
           mkdir -p ./media-upload
 
           # Allow partial failures - some Discord URLs may have expired
           npm run download-media -- \
-            --db ./data/${SOURCE}.sqlite \
+            --db "./data/${SOURCE}.sqlite" \
             --date "$DATE" \
             --output ./media-upload || echo "⚠️ Some downloads failed (expected for expired URLs)"
 
-          if [ -d "./media-upload" ] && [ -n "$(ls -A ./media-upload/*.* 2>/dev/null)" ]; then
+          if [ -d "./media-upload" ] && [ -n "$(ls -A ./media-upload/*.* 2>/dev/null || true)" ]; then
             FILE_COUNT=$(ls -1 ./media-upload/*.* 2>/dev/null | wc -l)
             echo "✅ Downloaded $FILE_COUNT Discord media files"
           else
@@ -200,12 +230,13 @@ jobs:
 
       - name: Generate manifest for Discord media
         if: hashFiles('data/elizaos.sqlite') != ''
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
+          set -euo pipefail
           npm run generate-manifest -- \
-            --db ./data/${SOURCE}.sqlite \
+            --db "./data/${SOURCE}.sqlite" \
             --date "$DATE" \
             --source "$SOURCE" \
             --output ./media-upload
@@ -218,25 +249,22 @@ jobs:
           fi
 
       - name: Upload Discord media to CDN and update manifest
-        if: inputs.dry_run != 'true' && hashFiles('media-upload/manifest.json') != ''
+        if: (!inputs.dry_run) && hashFiles('media-upload/manifest.json') != ''
         env:
           BUNNY_STORAGE_HOST: https://la.storage.bunnycdn.com
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
+          set -euo pipefail
           if [ ! -f "./media-upload/manifest.json" ]; then
             echo "ℹ️ No manifest to upload"
             exit 0
           fi
 
-          # Upload files from manifest and update it atomically
-          # Only files that successfully upload will get cdn_url added
           npm run upload-cdn -- \
             --manifest ./media-upload/manifest.json \
             --update-manifest
 
-          # Upload updated manifest to CDN
           npm run upload-cdn -- \
             --file ./media-upload/manifest.json \
             --remote "${SOURCE}-media/manifests/${DATE}.json"
@@ -246,43 +274,43 @@ jobs:
             --remote "${SOURCE}-media/manifests/latest.json"
 
       - name: Generate memes and posters
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
+          FORCE_REGENERATE: ${{ inputs.force_regenerate && 'true' || 'false' }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-          CONFIG="${{ inputs.config_name || 'elizaos' }}"
-
-          FORCE_FLAG=""
-          if [ "${{ inputs.force_regenerate }}" = "true" ]; then
-            FORCE_FLAG="--force"
+          set -euo pipefail
+          ARGS=(--json "./output/${SOURCE}/json/${DATE}.json" --config "${SOURCE}.json")
+          if [ "$FORCE_REGENERATE" = "true" ]; then
+            ARGS+=(--force)
           fi
 
-          npm run enrich-json -- \
-            --json "./output/${SOURCE}/json/${DATE}.json" \
-            --config "${CONFIG}.json" \
-            $FORCE_FLAG
+          npm run enrich-json -- "${ARGS[@]}"
 
       - name: Swap Discord URLs with CDN URLs
         if: hashFiles('media-upload/manifest.json') != ''
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
+          set -euo pipefail
           npm run upload-cdn -- \
             --swap-urls "./output/${SOURCE}/json/${DATE}.json" \
             --manifest ./media-upload/manifest.json \
             --output "./output/${SOURCE}/json/${DATE}.json"
 
       - name: Regenerate weekly summary with CDN URLs
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
+          FORCE_AI: ${{ inputs.force_ai_weekly && 'true' || 'false' }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
-          # Extract previous 6 days from gh-pages for ElizaOS summaries
+          set -euo pipefail
           echo "Extracting previous days for weekly regeneration..."
           for i in 1 2 3 4 5 6; do
             PREV_DATE=$(date -u -d "$DATE - $i days" +%Y-%m-%d)
             JSON_PATH="${SOURCE}/json/${PREV_DATE}.json"
-            if git ls-tree -r --name-only origin/gh-pages | grep -q "^${JSON_PATH}$"; then
+            if git ls-tree -r --name-only origin/gh-pages | grep -Fxq "$JSON_PATH"; then
               git show "origin/gh-pages:${JSON_PATH}" > "./output/${JSON_PATH}"
               echo "  Extracted: ${PREV_DATE}.json"
             else
@@ -290,28 +318,22 @@ jobs:
             fi
           done
 
-          # Also extract Discord summaries for weekly regeneration
           echo "Extracting Discord summaries for weekly regeneration..."
           mkdir -p ./output/discord/summaries/json
           for i in 0 1 2 3 4 5 6; do
             PREV_DATE=$(date -u -d "$DATE - $i days" +%Y-%m-%d)
             DISCORD_PATH="${SOURCE}/discord/json/${PREV_DATE}.json"
-            if git ls-tree -r --name-only origin/gh-pages | grep -q "^${DISCORD_PATH}$"; then
+            if git ls-tree -r --name-only origin/gh-pages | grep -Fxq "$DISCORD_PATH"; then
               git show "origin/gh-pages:${DISCORD_PATH}" > "./output/discord/summaries/json/${PREV_DATE}.json"
               echo "  Extracted Discord: ${PREV_DATE}.json"
             fi
           done
 
-          # Regenerate weekly.json with CDN-enriched daily JSONs
           echo "Regenerating weekly summaries..."
-
-          # Discord weekly (non-AI, raw combination)
           npm run weekly -- generate --format=discord
           echo "✅ Discord weekly regenerated"
 
-          # ElizaOS weekly - AI curation on Sundays or when forced
           DATA_DAY_OF_WEEK=$(date -u -d "$DATE" +%u)
-          FORCE_AI="${{ inputs.force_ai_weekly }}"
           if [ "$DATA_DAY_OF_WEEK" = "7" ] || [ "$FORCE_AI" = "true" ]; then
             echo "Generating AI-curated ElizaOS weekly (Sunday=$([[ $DATA_DAY_OF_WEEK = 7 ]] && echo 'yes' || echo 'no'), forced=$FORCE_AI)..."
             npm run weekly -- generate --format=elizaos --ai
@@ -322,57 +344,44 @@ jobs:
           fi
 
       - name: Prepare files for deployment
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-
-          mkdir -p ./public/${SOURCE}/json
+          set -euo pipefail
+          mkdir -p "./public/${SOURCE}/json" "./public/${SOURCE}/discord"
           cp "./output/${SOURCE}/json/${DATE}.json" "./public/${SOURCE}/json/${DATE}.json"
-
-          # Also copy CDN-enriched JSON to daily.json (overwrites the non-enriched version)
           cp "./output/${SOURCE}/json/${DATE}.json" "./public/${SOURCE}/json/daily.json"
           echo "✅ Copied CDN-enriched JSON to daily.json"
 
-          # Copy weekly.json (regenerated with CDN URLs)
           if [ -f "./output/${SOURCE}/json/weekly.json" ]; then
             cp "./output/${SOURCE}/json/weekly.json" "./public/${SOURCE}/json/weekly.json"
             echo "✅ Copied CDN-enriched ElizaOS weekly.json"
           fi
 
-          # Copy Discord weekly.json
-          mkdir -p ./public/${SOURCE}/discord
           if [ -f "./output/discord/summaries/json/weekly.json" ]; then
             cp "./output/discord/summaries/json/weekly.json" "./public/${SOURCE}/discord/weekly.json"
             echo "✅ Copied Discord weekly.json"
           fi
 
           touch ./public/.nojekyll
-
           echo "✅ Final JSON ready for deployment"
 
       - name: Verify CDN uploads before deployment
-        if: inputs.dry_run != 'true' && hashFiles('media-upload/manifest.json') != ''
+        if: (!inputs.dry_run) && hashFiles('media-upload/manifest.json') != ''
         env:
           BUNNY_STORAGE_HOST: https://la.storage.bunnycdn.com
         run: |
+          set -euo pipefail
           if [ ! -f "./media-upload/manifest.json" ]; then
             echo "ℹ️ No manifest to verify"
             exit 0
           fi
 
-          # Check if CDN credentials are available (without logging values)
-          if [ -z "$BUNNY_STORAGE_ZONE" ] || [ -z "$BUNNY_STORAGE_PASSWORD" ]; then
+          if [ -z "${BUNNY_STORAGE_ZONE:-}" ] || [ -z "${BUNNY_STORAGE_PASSWORD:-}" ]; then
             echo "⚠️ CDN credentials not set. Using public CDN URL verification..."
           fi
 
-          echo "🔍 Verifying CDN uploads with batched polling (6 rounds, ~53s max)..."
-          echo "   - Storage API check: source of truth for upload success"
-          echo "   - CDN URL check: validates edge propagation"
-          echo "   - Minor failures (≤3 files or ≤10%): allow deployment with warnings"
-          echo "   - Systemic failures (>10%): block deployment"
-
-          # Exit code 0: Success or minor failures (deployment continues)
-          # Exit code 1: Systemic failure (blocks deployment)
           npm run upload-cdn -- \
             --manifest ./media-upload/manifest.json \
             --verify \
@@ -381,41 +390,47 @@ jobs:
           echo "✅ Verification complete - proceeding to deployment"
 
       - name: Deploy to gh-pages
-        if: inputs.dry_run != 'true'
-        uses: peaceiris/actions-gh-pages@v4
+        if: '!inputs.dry_run'
+        uses: peaceiris/actions-gh-pages@4f9cc6602d3f66b9c108549d475ec49e8ef4d45e # v4.0.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./public
           publish_branch: gh-pages
           keep_files: true
-          commit_message: "Add CDN media to ${{ inputs.config_name || 'elizaos' }}/json/${{ steps.date.outputs.date }}.json and daily.json"
+          commit_message: "Add CDN media to ${{ steps.date.outputs.source }}/json/${{ steps.date.outputs.date }}.json and daily.json"
 
       - name: Summary
+        env:
+          SOURCE: ${{ steps.date.outputs.source }}
+          DATE: ${{ steps.date.outputs.date }}
+          FORCE_REGENERATE: ${{ inputs.force_regenerate && 'true' || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         run: |
-          SOURCE="${{ inputs.config_name || 'elizaos' }}"
-          DATE="${{ steps.date.outputs.date }}"
-          CONFIG="${{ inputs.config_name || 'elizaos' }}"
+          set -euo pipefail
+          {
+            echo "## Media CDN Processing Summary"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---------|-------|"
+            echo "| Date | \`$DATE\` |"
+            echo "| Source | \`$SOURCE\` |"
+            echo "| Config | \`$SOURCE\` |"
+            echo "| Force Regenerate | $FORCE_REGENERATE |"
+            echo "| Dry Run | $DRY_RUN |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "## Media CDN Processing Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Setting | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|---------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Date | \`$DATE\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Source | \`$SOURCE\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Config | \`$CONFIG\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Force Regenerate | ${{ inputs.force_regenerate || 'true' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Dry Run | ${{ inputs.dry_run || 'false' }} |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-
-          if [ "${{ inputs.dry_run }}" != "true" ]; then
+          if [ "$DRY_RUN" != "true" ]; then
             CDN_BASE="${BUNNY_CDN_URL:-https://cdn.elizaos.news}"
-            echo "### CDN URLs" >> $GITHUB_STEP_SUMMARY
-            echo "- Media: ${CDN_BASE}/${SOURCE}-media/" >> $GITHUB_STEP_SUMMARY
-            echo "- Latest manifest: ${CDN_BASE}/${SOURCE}-media/manifests/latest.json" >> $GITHUB_STEP_SUMMARY
-            echo "- Dated manifest: ${CDN_BASE}/${SOURCE}-media/manifests/${DATE}.json" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "✅ Memes, posters, and Discord media uploaded to CDN" >> $GITHUB_STEP_SUMMARY
-            echo "✅ All URLs swapped to CDN in JSON summary" >> $GITHUB_STEP_SUMMARY
+            {
+              echo "### CDN URLs"
+              echo "- Media: ${CDN_BASE}/${SOURCE}-media/"
+              echo "- Latest manifest: ${CDN_BASE}/${SOURCE}-media/manifests/latest.json"
+              echo "- Dated manifest: ${CDN_BASE}/${SOURCE}-media/manifests/${DATE}.json"
+              echo ""
+              echo "✅ Memes, posters, and Discord media uploaded to CDN"
+              echo "✅ All URLs swapped to CDN in JSON summary"
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Cleanup
@@ -427,12 +442,19 @@ jobs:
 
       - name: Alert on failure
         if: failure()
+        env:
+          WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          WEBHOOK_URL="${{ secrets.ALERT_WEBHOOK_URL }}"
+          set -euo pipefail
           if [ -n "$WEBHOOK_URL" ]; then
-            curl -X POST "$WEBHOOK_URL" \
+            PAYLOAD=$(jq -nc \
+              --arg content "<@213767993153290250> ⚠️ **Media CDN Processing** failed: https://github.com/${REPO}/actions/runs/${RUN_ID}" \
+              '{content: $content}')
+            curl -fsS -X POST "$WEBHOOK_URL" \
               -H "Content-Type: application/json" \
-              -d '{"content": "<@213767993153290250> ⚠️ **Media CDN Processing** failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"}'
+              --data "$PAYLOAD"
           else
             echo "⚠️ ALERT_WEBHOOK_URL not configured, skipping failure notification"
           fi
