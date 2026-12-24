@@ -1,6 +1,6 @@
 # Digital Gardener
 
-Digital Gardener 2.0 provides two command-line workflows. The collection runners use existing plugin configurations and SQLite databases. The garden CLI turns collected material, web pages, RSS feeds and GitHub repositories into searchable Markdown notes.
+Digital Gardener 2.1 provides two command-line workflows. The collection runners use existing plugin configurations and SQLite databases. The garden CLI turns local files, Obsidian vaults, collected material, web pages, RSS feeds and GitHub repositories into searchable Markdown notes.
 
 ## Existing installations
 
@@ -49,8 +49,11 @@ Run these commands from the repository after installing dependencies.
 # 1. Initialize a workspace (creates garden.config.json, .digital-gardener/garden.sqlite, ./garden/)
 npm run garden -- init
 
-# 2. Add a web article, RSS/Atom feed, or public GitHub repo
+# 2. Add a local directory, Obsidian vault, PDF, web article, RSS/Atom feed, or public GitHub repo
 #    Immediately writes Obsidian-compatible clippings into ./garden/ and indexes into SQLite FTS5
+npm run garden -- add ./docs
+npm run garden -- add ~/obsidian-vault
+npm run garden -- add ./research-paper.pdf
 npm run garden -- add https://www.sqlite.org/fts5.html
 npm run garden -- add https://simonwillison.net/atom/everything/
 npm run garden -- add github:bozp-pzob/digital-gardener
@@ -58,9 +61,21 @@ npm run garden -- add github:bozp-pzob/digital-gardener
 # 3. Search locally offline (zero LLM required)
 npm run garden -- search "external content triggers"
 
-# 4. Export a clean static site (index.html + reader.js + notes/*.md + garden.json)
+# 4. Watch local folders incrementally for edits and additions
+npm run garden -- watch ./docs
+
+# 5. Export a clean static site (index.html + reader.js + notes/*.md + garden.json)
 npm run garden -- publish --out ./dist-garden
 ```
+
+### Local Files, Obsidian Vaults & `.gardenignore`
+
+Local sources support **Markdown (`.md`, `.markdown`), plain text (`.txt`), JSON (`.json`), CSV (`.csv`), and PDF (`.pdf`)** files — either as individual files or recursive directories:
+
+- **Private by default:** Local sources are stored with `visibility: "private"` and automatically excluded from `publish`. Pass `--public` to `add` or `watch` only when you intend to publish a local folder.
+- **Obsidian vault compatible:** Parses YAML frontmatter (`title`, `tags`, `aliases`), extracts inline `#tags`, normalizes `[[wikilinks]]`, strips `%% comments %%`, and automatically skips `.obsidian/` and `.trash/`.
+- **`.gardenignore`:** Place a `.gardenignore` file (standard `.gitignore` syntax) inside any ingested folder or workspace root to exclude files or subdirectories. Built-in guards also skip `.git/`, `node_modules/`, `.env*`, `./garden/`, symlinks escaping the root, and binary files.
+- **Incremental change detection & watching:** Raw SHA-256 content hashing skips unchanged files (including PDFs), tracks `A → B → A` reversions, and soft-deletes clippings when local files are removed. Run `digital-gardener watch [path]` to keep your garden synced in real time (or `--once` for a single sync pass).
 
 ---
 
@@ -127,7 +142,8 @@ Once deployed, submit `{your-homepage}/garden.json` to [`digitalgardener.io/expl
 | Command | What it does |
 | :--- | :--- |
 | `digital-gardener init` | Initialize workspace, SQLite DB, `./garden/`, and safe `.gitignore` |
-| `digital-gardener add <target>` | Add & harvest a URL, RSS/Atom feed, or `github:owner/repo` (writes zero-key clipping) |
+| `digital-gardener add <target> [--public]` | Add & harvest a local file/directory, Obsidian vault, URL, RSS/Atom feed, or `github:owner/repo` (writes zero-key clipping; local sources default to private) |
+| `digital-gardener watch [path] [--once] [--debounce <ms>]` | Watch local sources incrementally and project changes in real time |
 | `digital-gardener search <query>` | Local FTS5 search (`--scope notes\|items\|all`, `--json`) |
 | `digital-gardener update` | Re-fetch active sources, update clippings, and compile evergreen notes (requires explicit LLM) |
 | `digital-gardener status` | Show active sources, compile backlog, notes, and pending proposals |

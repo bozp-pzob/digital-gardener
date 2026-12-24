@@ -19,6 +19,7 @@ import { runStdioMcpServer } from "../mcp/server.js";
 import { publishStaticGarden } from "../publish/StaticPublisher.js";
 import { addAndHarvestSource, refreshActiveSources } from "../sources/harvest.js";
 import { importLegacy, readLegacyConfig } from "../sources/legacyImport.js";
+import { startLocalWatcher } from "../sources/LocalWatcher.js";
 import { GardenStorage } from "../storage/GardenStorage.js";
 import { MarkdownProjector } from "../storage/MarkdownProjector.js";
 import { createLogger } from "./logger.js";
@@ -75,8 +76,8 @@ export function buildProgram(): Command {
 
   program
     .name("digital-gardener")
-    .description("Local-first CLI that compiles URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes.")
-    .version("2.0.1")
+    .description("Local-first CLI that compiles local documents, Obsidian vaults, URLs, RSS feeds, and GitHub repos into living, citation-grounded Markdown notes.")
+    .version("2.1.0")
     .option("--dir <path>", "Explicit garden workspace directory")
     .option("--verbose", "Enable verbose diagnostic logs to stderr", false);
 
@@ -139,9 +140,10 @@ export function buildProgram(): Command {
 
   program
     .command("add <target>")
-    .description("Add and harvest a URL, RSS/Atom feed, or github:owner/repo (projects zero-key clippings immediately)")
+    .description("Add and harvest a local file/directory, Obsidian vault, URL, RSS/Atom feed, or github:owner/repo (projects zero-key clippings immediately)")
     .option("--allow-http", "Allow plain http:// URLs (still enforces public IP allowlist)", false)
-    .action(async (target: string, cmdOpts: { allowHttp?: boolean }) => {
+    .option("--public", "Mark a newly added local source as public (local sources default to private)", false)
+    .action(async (target: string, cmdOpts: { allowHttp?: boolean; public?: boolean }) => {
       const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
       const logger = createLogger({ verbose: globalOpts.verbose });
       const rootDir = requireGardenRoot(globalOpts.dir);
@@ -163,10 +165,15 @@ export function buildProgram(): Command {
           projector,
           logger,
           allowHttp: cmdOpts.allowHttp,
+          workspaceRoot: rootDir,
+          visibility: cmdOpts.public ? "public" : undefined,
         });
 
         logger.success(
-          `Harvested ${result.source.name} (${result.source.type}, ${result.source.visibility}): ${result.harvest.newRevisions} new revision(s), ${result.harvest.unchangedItems} unchanged.`
+          `Harvested ${result.source.name} (${result.source.type}, ${result.source.visibility}): ${result.harvest.newRevisions} new revision(s), ${result.harvest.unchangedItems} unchanged` +
+            (result.harvest.deletedClippings > 0
+              ? `, ${result.harvest.deletedClippings} removed.`
+              : ".")
         );
         logger.info(
           `Projected ${result.projection.applied} note(s) into ${paths.notesDir}` +
@@ -240,7 +247,7 @@ export function buildProgram(): Command {
         process.stdout.write(
           [
             `Workspace: ${rootDir}`,
-            `Sources:   ${status.sources.active} active (url: ${status.sources.byType.url}, rss: ${status.sources.byType.rss}, github: ${status.sources.byType.github}, legacy: ${status.sources.byType.legacy})`,
+            `Sources:   ${status.sources.active} active (local: ${status.sources.byType.local}, url: ${status.sources.byType.url}, rss: ${status.sources.byType.rss}, github: ${status.sources.byType.github}, legacy: ${status.sources.byType.legacy})`,
             `Items:     ${status.items.total} items, ${status.items.revisions} revisions (${status.items.uncompiledRevisions} waiting to compile, ${status.items.quarantinedRevisions} quarantined)`,
             `Notes:     ${status.notes.active} active (${status.notes.clippings} clippings, ${status.notes.evergreen} evergreen)`,
             `Proposals: ${status.proposals.pending} pending`,
@@ -421,6 +428,7 @@ export function buildProgram(): Command {
               projector,
               logger,
               allowHttp: cmdOpts.allowHttp,
+              workspaceRoot: rootDir,
             });
             logger.info(
               `Refreshed ${refreshRes.refreshedSources} source(s): ${refreshRes.totalNewRevisions} new revision(s), ${refreshRes.projection.applied} clipping(s) projected.`
@@ -549,6 +557,7 @@ export function buildProgram(): Command {
           projector,
           logger,
           allowHttp: cmdOpts.allowHttp,
+          workspaceRoot: rootDir,
         });
         logger.success(
           `Refreshed ${res.refreshedSources} source(s): ${res.totalNewRevisions} new revision(s), ${res.projection.applied} note(s) projected.`
@@ -556,6 +565,94 @@ export function buildProgram(): Command {
       } finally {
         await storage.close();
       }
+    });
+
+  program
+    .command("watch [target]")
+    .description("Watch local files, folders, or Obsidian vaults incrementally and project changes in real time")
+    .option("--debounce <ms>", "Debounce window in milliseconds for filesystem events", "300")
+    .option("--public", "Mark a newly registered local path as public (defaults to private)", false)
+    .option("--once", "Perform a single incremental local sync pass and exit", false)
+    .action(async (target: string | undefined, cmdOpts: { debounce: string; public?: boolean; once?: boolean }) => {
+      const globalOpts = program.opts<{ dir?: string; verbose?: boolean }>();
+      const logger = createLogger({ verbose: globalOpts.verbose });
+      const rootDir = requireGardenRoot(globalOpts.dir);
+      const paths = getGardenPaths(rootDir);
+      const debounceMs = Number.parseInt(cmdOpts.debounce, 10);
+
+      const storage = new GardenStorage(paths.dbPath);
+      await storage.open();
+
+      const projector = new MarkdownProjector({
+        storage,
+        notesDir: paths.notesDir,
+        proposalsDir: paths.proposalsDir,
+        logger,
+      });
+
+      let sourceIds: string[] | undefined;
+      if (target) {
+        const added = await addAndHarvestSource({
+          rawTarget: target,
+          storage,
+          projector,
+          logger,
+          workspaceRoot: rootDir,
+          visibility: cmdOpts.public ? "public" : undefined,
+        });
+        if (added.source.type !== "local") {
+          await storage.close();
+          throw new Error(`"watch" only supports local file/directory targets (got ${added.source.type}).`);
+        }
+        sourceIds = [added.source.id];
+        logger.success(
+          `Initial sync for ${added.source.name} (${added.source.visibility}): ${added.harvest.newRevisions} new revision(s), ${added.projection.applied} note(s) projected.`
+        );
+      }
+
+      if (cmdOpts.once) {
+        try {
+          if (!target) {
+            const res = await refreshActiveSources({
+              storage,
+              projector,
+              logger,
+              workspaceRoot: rootDir,
+              sourceTypes: ["local"],
+            });
+            logger.success(
+              `Synced ${res.refreshedSources} local source(s): ${res.totalNewRevisions} new revision(s), ${res.totalDeletedClippings} removed, ${res.projection.applied} note(s) projected.`
+            );
+          }
+        } finally {
+          await storage.close();
+        }
+        return;
+      }
+
+      const handle = await startLocalWatcher({
+        storage,
+        projector,
+        logger,
+        workspaceRoot: rootDir,
+        sourceIds,
+        debounceMs: Number.isFinite(debounceMs) ? debounceMs : 300,
+      });
+
+      logger.info("Watching for changes... Press Ctrl+C to stop.");
+
+      await new Promise<void>((resolve) => {
+        const shutdown = async () => {
+          process.off("SIGINT", shutdown);
+          process.off("SIGTERM", shutdown);
+          logger.info("Stopping local watcher...");
+          await handle.stop();
+          await storage.close();
+          resolve();
+        };
+        process.on("SIGINT", shutdown);
+        process.on("SIGTERM", shutdown);
+      });
     });
 
   program

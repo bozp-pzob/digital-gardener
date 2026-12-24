@@ -1,4 +1,4 @@
-export type SourceType = "url" | "rss" | "github" | "legacy";
+export type SourceType = "url" | "rss" | "github" | "legacy" | "local";
 export type Visibility = "public" | "private";
 export type NoteKind = "clipping" | "evergreen";
 

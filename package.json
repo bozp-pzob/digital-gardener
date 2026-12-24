@@ -1,6 +1,6 @@
 {
   "name": "digital-gardener",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Plugin-based collection and historical CLI runners with a local-first Markdown garden, SQLite search and read-only MCP.",
   "type": "commonjs",
   "engines": {
@@ -53,27 +53,29 @@
     "@modelcontextprotocol/sdk": "^1.26.0",
     "@mozilla/readability": "^0.6.0",
     "commander": "^14.0.2",
+    "discord.js": "^14.17.3",
+    "dotenv": "^17.2.3",
+    "ignore": "^7.0.18",
     "ipaddr.js": "^2.2.0",
     "jsdom": "^27.0.1",
+    "node-fetch": "^3.3.2",
     "openai": "^6.15.0",
     "rss-parser": "^3.13.0",
     "sqlite": "^5.1.1",
     "sqlite3": "^5.1.7",
+    "ts-node": "^10.9.2",
     "undici": "^7.10.0",
+    "unpdf": "^3.1.0",
     "yaml": "^2.7.1",
-    "zod": "^4.6.7",
-    "discord.js": "^14.17.3",
-    "dotenv": "^17.2.3",
-    "node-fetch": "^3.3.2",
-    "ts-node": "^10.9.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/jsdom": "^30.0.0",
     "@types/node": "^22.15.0",
+    "tsconfig-paths": "^4.2.0",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
-    "vitest": "^5.1.2",
-    "tsconfig-paths": "^4.2.0"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "tar": "^8.2.0",

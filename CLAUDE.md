@@ -1,10 +1,10 @@
 # CLAUDE.md
 
-Guidance for coding agents working in `digital-gardener` (v2.0).
+Guidance for coding agents working in `digital-gardener` (v2.1).
 
 ## Project Overview
 
-Digital Gardener is a local-first TypeScript CLI (Node.js ≥ 22.12, ESM garden CLI and CommonJS collection runners) that compiles URLs, RSS/Atom feeds, and public GitHub repos into living, citation-grounded Markdown notes (`./garden/`), backed by an append-only SQLite ledger with synchronized FTS5 search, a read-only stdio MCP server, and a static GitHub Pages publisher compatible with `digitalgardener.io/explore`.
+Digital Gardener is a local-first TypeScript CLI (Node.js ≥ 22.12, ESM garden CLI and CommonJS collection runners) that compiles local files/directories (Markdown/Obsidian, TXT, JSON, CSV, PDF), URLs, RSS/Atom feeds, and public GitHub repos into living, citation-grounded Markdown notes (`./garden/`), backed by an append-only SQLite ledger with synchronized FTS5 search, incremental filesystem watching (`watch`), a read-only stdio MCP server, and a static GitHub Pages publisher compatible with `digitalgardener.io/explore`.
 
 ## Commands
 
@@ -33,3 +33,4 @@ The trusted collection runners in `src/index.ts` and `src/historical.ts` use the
    - Never add `dotenv` or load `.env` from CWD. Never allow `garden.config.json` to specify `llm` or `baseURL`. Pin `OPENAI_API_KEY` to `api.openai.com`, `OPENROUTER_API_KEY` to `openrouter.ai`, and `DIGITAL_GARDENER_GITHUB_TOKEN` to `api.github.com`.
    - Always escape untrusted inline text with `escapeMarkdownInline` (`\` first, newlines collapsed, HTML/backticks/tildes/brackets escaped).
    - `StaticPublisher` exports strictly from DB `visibility = 'public'` snapshots into a staging dir, scans exact staged bytes for secrets, then swaps atomically.
+   - Local file sources (`src/sources/LocalFileSource.ts`, `src/sources/LocalWatcher.ts`) default to `visibility = 'private'`, enforce `.gardenignore` + symlink-escape/loop protection, and refuse self-ingestion of `./garden/`, `.digital-gardener/`, and `.garden-proposals/`.

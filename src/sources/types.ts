@@ -9,15 +9,20 @@ export interface SourceFetchResult {
   detectedName?: string;
   visibility?: Visibility;
   hintedFeedUrls?: string[];
+  deletedExternalIds?: string[];
+}
+
+export interface SourceFetchContext<TParams = Record<string, unknown>> {
+  params: TParams;
+  cursor: string | null;
+  http: SafeFetch;
+  allowHttp?: boolean;
+  logger: Logger;
+  workspaceRoot?: string;
+  visibility?: Visibility;
 }
 
 export interface SourceAdapter<TParams = Record<string, unknown>> {
   readonly type: SourceType;
-  fetch(ctx: {
-    params: TParams;
-    cursor: string | null;
-    http: SafeFetch;
-    allowHttp?: boolean;
-    logger: Logger;
-  }): Promise<SourceFetchResult>;
+  fetch(ctx: SourceFetchContext<TParams>): Promise<SourceFetchResult>;
 }

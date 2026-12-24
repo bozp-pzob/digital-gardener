@@ -31,6 +31,7 @@ export interface CommitHarvestResult {
   newItems: number;
   newRevisions: number;
   unchangedItems: number;
+  deletedClippings: number;
   clippingNoteIds: string[];
 }
 
@@ -230,7 +231,7 @@ export class GardenStorage {
     expectedCursorGeneration: number,
     harvestedItems: HarvestedItem[],
     nextCursor: string | null,
-    options: { visibility?: Visibility } = {}
+    options: { visibility?: Visibility; deletedExternalIds?: string[] } = {}
   ): Promise<CommitHarvestResult> {
     const db = this.requireWritable();
     const now = Math.floor(Date.now() / 1000);
@@ -238,6 +239,7 @@ export class GardenStorage {
     let newItems = 0;
     let newRevisions = 0;
     let unchangedItems = 0;
+    let deletedClippings = 0;
     const clippingNoteIds: string[] = [];
 
     await db.exec("BEGIN IMMEDIATE;");
@@ -368,16 +370,66 @@ export class GardenStorage {
         newRevisions += 1;
 
         // Deterministic zero-key clipping projection for both `add` and `update`
+        const rawMetaTags = Array.isArray(rawItem.metadata?.tags)
+          ? rawItem.metadata.tags.filter((t): t is string => typeof t === "string")
+          : [];
         const clippingNoteId = await this.upsertClippingNoteTx(db, {
           itemId,
           itemRevisionId: revisionId,
           title: safeTitle,
           sanitizedText,
           sourceUrl: safeUrl,
+          extraTags: rawMetaTags,
           visibility: sourceVisibility,
           now,
         });
         clippingNoteIds.push(clippingNoteId);
+      }
+
+      // Soft-delete clippings for removed local files (append-only item_revisions stay intact for evergreen citations)
+      if (options.deletedExternalIds && options.deletedExternalIds.length > 0) {
+        for (const extId of options.deletedExternalIds) {
+          const itemRow = await db.get<{ id: string }>(
+            "SELECT id FROM items WHERE source_id = ? AND external_id = ?",
+            sourceId,
+            extId
+          );
+          if (!itemRow) continue;
+          const activeClippings = await db.all<any[]>(
+            `SELECT * FROM notes
+             WHERE source_item_id = ? AND kind = 'clipping' AND deleted_at IS NULL`,
+            itemRow.id
+          );
+          for (const clip of activeClippings) {
+            await db.run(
+              "UPDATE notes SET deleted_at = ?, updated_at = ? WHERE id = ?",
+              now,
+              now,
+              clip.id
+            );
+            await db.run(
+              `UPDATE projection_outbox
+               SET status = 'superseded', updated_at = ?
+               WHERE note_id = ? AND status IN ('pending', 'proposal_written')`,
+              now,
+              clip.id
+            );
+            await db.run(
+              `INSERT INTO projection_outbox (
+                 note_id, note_version, op, target_slug, previous_slug,
+                 expected_prev_hash, previous_expected_hash, desired_hash,
+                 status, error_text, created_at, updated_at
+               ) VALUES (?, ?, 'delete', ?, NULL, ?, NULL, NULL, 'pending', NULL, ?, ?)`,
+              clip.id,
+              clip.version,
+              clip.last_projected_slug ?? clip.slug,
+              clip.last_projected_hash ?? null,
+              now,
+              now
+            );
+            deletedClippings += 1;
+          }
+        }
       }
 
       const cursorRes = await db.run(
@@ -395,7 +447,7 @@ export class GardenStorage {
       }
 
       await db.exec("COMMIT;");
-      return { newItems, newRevisions, unchangedItems, clippingNoteIds };
+      return { newItems, newRevisions, unchangedItems, deletedClippings, clippingNoteIds };
     } catch (err) {
       await db.exec("ROLLBACK;");
       throw err;
@@ -410,6 +462,7 @@ export class GardenStorage {
       title: string;
       sanitizedText: string;
       sourceUrl: string | null;
+      extraTags?: string[];
       visibility: Visibility;
       now: number;
     }
@@ -423,7 +476,14 @@ export class GardenStorage {
     const excerptSlice = this.buildClippingExcerpt(params.sanitizedText);
     const claimId = "clipping-excerpt";
     const claimText = excerptSlice.summary;
-    const tags = ["clipping"];
+    const tags = Array.from(
+      new Set([
+        "clipping",
+        ...(params.extraTags ?? [])
+          .map((t) => sanitizeSingleLineText(t).toLowerCase())
+          .filter(Boolean),
+      ])
+    ).slice(0, 20);
     const tagsText = tags.join(" ");
 
     let noteId: string;
@@ -1182,7 +1242,7 @@ export class GardenStorage {
     const sources = await db.all<Array<{ type: SourceType; archived_at: number | null }>>(
       "SELECT type, archived_at FROM sources"
     );
-    const byType: Record<SourceType, number> = { url: 0, rss: 0, github: 0, legacy: 0 };
+    const byType: Record<SourceType, number> = { url: 0, rss: 0, github: 0, legacy: 0, local: 0 };
     let activeSources = 0;
     for (const s of sources) {
       if (s.archived_at === null) {
